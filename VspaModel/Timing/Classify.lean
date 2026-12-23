@@ -7,6 +7,7 @@ import VspaModel.Basic
 import VspaModel.Sx.Text
 import VspaModel.Sx.Expr
 import VspaModel.Target.Ip
+import VspaModel.Timing.Targets
 
 namespace Vspa.Timing
 open Vspa.Sx
@@ -71,14 +72,17 @@ structure BInfo where
   done      : Bool := false
   ccUse     : Bool := false
   ccSet     : Bool := false
-  /-- Registers read as sources (for the scalar-load use rule). -/
+  /-- Every register that a scalar load writes (`ldm` and `popm` write several; `sload` is the first). -/
+  loads     : List String := []
+  /-- Registers whose old value the bundle uses: the sources, and the target of an op that works on it
+  (`sub g3, 1`: `Targets.lean`). -/
   regReads  : List String := []
   /-- `jsr gX` / `jmp gX`: the register it jumps through (read one bundle early, T17-jump-reg). -/
   jumpReg   : Option String := none
   /-- Registers written by a destination operand (ALU-like ops, loads), lower case. -/
   regWrites : List String := []
   /-- A scalar op whose result lands late: (destination, L), usable from the L-th bundle
-  (`ld`/`ldh`/`mpy` 4, `div`/`mod` 7, a slow-range `mvip` read and `mv.w`/`mv.h gX, [rS0]` 2). -/
+  (`Targets.lean`: loads and `mpy` 4, `div`/`mod` 7, `log2` 2; a slow-range `mvip` read and `mv.w`/`mv.h gX, [rS0]` 2). -/
   late      : List (String × Nat) := []
   deriving Inhabited
 
@@ -143,6 +147,7 @@ def isVraRead (stem : String) (sfx ops : List String) : Bool :=
 
 def addInsn (b : BInfo) (ins : SxInsn) : BInfo := Id.run do
   let (stem, sfx) := splitMnemonic ins.mnemonic
+  let stem := unslot stem
   let ops := ins.operands
   let op0 := (ops.headD "").toList
   let firstIsMem := op0.head? == some '['
@@ -154,26 +159,27 @@ def addInsn (b : BInfo) (ins : SxInsn) : BInfo := Id.run do
   if stem == "cmp" || stem == "btst" || sfx.contains "ucc" ||
      (stem == "mv" && lowerS (ops.headD "") == "cc") then
     b := { b with ccSet := true }
-  -- source registers (heuristic: first operand is a destination for ALU-like ops)
-  let destFirst := !(stem == "cmp" || stem == "btst" || stem.startsWith "st" ||
-    stem == "jmp" || stem == "jsr" || stem == "set" || stem == "fill" || stem == "rd" ||
-    stem == "wr") && isRegTok (ops.headD "")
-  -- `xtrm aU, gX` / `xtrm aU` / `xtrm gX`: every operand is a result, none is read
-  let srcOps := if stem == "xtrm" then [] else if destFirst then ops.drop 1 else ops
-  b := { b with regReads := b.regReads ++ srcOps.flatMap regsIn }
-  if stem == "xtrm" then
-    b := { b with regWrites := b.regWrites ++ (ops.map (lowerS ∘ trimS)).filter isRegTok }
-  else if destFirst then b := { b with regWrites := b.regWrites ++ [lowerS (trimS (ops.headD ""))] }
+  -- the registers the op writes: its first operand, of `ldm`, `popm` and `xtrm` every one before
+  -- the address; and what it reads: the other operands, and the target where the op works on its
+  -- old value (`sub g3, 1`: measured, `Targets.lean`)
+  let targets :=
+    if isMany stem then (ops.map (lowerS ∘ trimS)).filter isRegTok
+    else if !onlyReads stem && isRegTok (ops.headD "") then [lowerS (trimS (ops.headD ""))] else []
+  let old := if readsTarget stem ops.length then targets else []
+  b := { b with regReads := b.regReads ++ old ++ (ops.drop targets.length).flatMap regsIn
+                regWrites := b.regWrites ++ targets }
   -- `mv.w` / `mv.h gX, [rS0]`: the VRA element reaches gX from the 2nd bundle on (🧪 ISS
   -- 2026-12-22, docs/RULES.md T17-vra-read-use)
   if isVraRead stem sfx ops then
     b := { b with late := b.late ++ [(lowerS (trimS (ops.headD "")), 2)] }
-  -- late results (BACKEND.md §5.3 and the oracle WAW probe, 🧪 ISS 2026-12-21)
-  if (stem == "mpy" || stem == "div" || stem == "mod") && destFirst then
-    b := { b with late := b.late ++ [(lowerS (trimS (ops.headD "")), if stem == "mpy" then 4 else 7)] }
+  -- late results (`Targets.lean`, 🧪 ISS)
+  let L := ((targetRow stem ops.length).map (·.2)).getD 1
+  let load := ["ld", "ldh", "ldm", "popm"].contains stem
+  if L > 1 && !(load && firstIsMem) then
+    b := { b with late := b.late ++ targets.map (·, L), loads := if load then b.loads ++ targets else b.loads }
   -- a slow-range `mvip` read (word index 0x40..0xFF, immediate): gX is seen from the 2nd bundle
   -- on (🧪 ISS 2026-12-21 and silicon, MACHINE.md "IP registers")
-  if stem == "mvip" && destFirst && ops.length ≥ 2 then
+  if stem == "mvip" && !targets.isEmpty && ops.length ≥ 2 then
     if let some v := Vspa.Sx.evalConst (trimS (ops[1]!)) then
       if Vspa.Target.vspa2Ip.slow v.toNat && v ≥ 0 then
         b := { b with late := b.late ++ [(lowerS (trimS (ops.headD "")), 2)] }
@@ -207,12 +213,12 @@ def addInsn (b : BInfo) (ins : SxInsn) : BInfo := Id.run do
     if firstIsMem then return { b with vload := true }
     else if !ops.isEmpty then
       let r := lowerS (trimS (ops.headD ""))
-      return { b with sload := some r, late := b.late ++ [(r, 4)] }
+      return { b with sload := some r }
     else return b
-  | "ldh" | "ldm" =>
+  | "ldh" | "ldm" | "popm" =>
     if ops.isEmpty then return b
     let r := lowerS (trimS (ops.headD ""))
-    return { b with sload := some r, late := b.late ++ (if stem == "ldh" then [(r, 4)] else []) }
+    return { b with sload := some r }
   | "st" =>
     if sfx.contains "ippu" || sfx.contains "vcpu" then return b
     if firstIsMem && (ops.length == 1 || sfx.contains "high" || sfx.contains "low") then
@@ -256,6 +262,10 @@ def addInsn (b : BInfo) (ins : SxInsn) : BInfo := Id.run do
                       fbOp := b.fbOp || stem == "maf" || stem == "mafac" }
     if ops.isEmpty && sauStems.contains stem then return { b with sauOp := true }
     return b
+
+/-- For a message: `r` is read as the target of an op that works on its old value. -/
+def asTarget (b : BInfo) (r : String) : String :=
+  if b.regWrites.contains r then s!" (an op with two operands, like `sub {r}, 1`, works on the old value of its target)" else ""
 
 def classify (bd : Bundle) : BInfo := bd.insns.foldl addInsn {}
 

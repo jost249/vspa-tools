@@ -11,15 +11,15 @@ observation* (what vspa2-as of the 14.00 beta toolchain writes, options `-mvcpu 
 
 | What | Result |
 |---|---|
-| Python discovery assembler `encoding/asm.py` vs vspa2-as, corpus (155 timing kernels + 1 harness kernel, preprocessed) | **156/156 files byte-identical**, all sections incl. IPPU `.itext` |
-| Lean assembler `vspa-as` (`VspaModel/Encode/`) vs vspa2-as, same corpus, section bytes | **156/156 files byte-identical**, 29414/29414 words |
-| Lean `vspa-as -o x.o` vs vspa2-as's object (`check_elf.py`) | **156/156 `.o` files byte-identical** (header, sections, symbols, 1551 relocations, `.mw_info`, string tables, layout) |
-| Learned VCPU forms vs single-op probes (`check_probes.py`) | 95340/95340 accepted probes encoded exactly; 0 false accepts on 79628 rejected probes |
-| Learned IPPU forms (`ippu.py check`) | 4948/4948 exact, 0 false accepts on 26915 rejects, 388/388 corpus bundles |
-| Lean target description | 391 encodings (`Record`), 368 canonical, 460 spellings (`AsmForm`) |
+| Python discovery assembler `encoding/asm.py` vs vspa2-as, corpus (the 121 public kernels, the timing probe and our 4 files of example lines, preprocessed) | **126/126 files byte-identical**, all sections incl. IPPU `.itext` |
+| Lean assembler `vspa-as` (`VspaModel/Encode/`) vs vspa2-as, same corpus, section bytes | **126/126 files byte-identical**, 22042/22042 words |
+| Lean `vspa-as -o x.o` vs vspa2-as's object (`check_elf.py`) | **126/126 `.o` files byte-identical** (header, sections, symbols, 1532 relocations, `.mw_info`, string tables, layout) |
+| Learned VCPU forms vs single-op probes (`check_probes.py`) | 97353/97353 accepted probes encoded exactly; 0 false accepts on 80838 rejected probes |
+| Learned IPPU forms (`ippu.py check`) | 4990/4990 exact, 0 false accepts on 27244 rejects, 230/230 corpus bundles |
+| Lean target description | 414 encodings (`Record`), 376 canonical, 488 spellings (`AsmForm`) |
 | Lean proofs | `decode_sound`, `decode_complete`, `decode_encode` (canonical records), no `sorry` |
 
-Coverage is the instruction *shapes the corpus uses* (436 VCPU forms, 24 IPPU
+Coverage is the instruction *shapes the corpus uses* (464 VCPU forms, 24 IPPU
 forms), each swept over all its registers, keywords and immediate bit patterns — not yet the whole
 ISA. A shape outside the corpus is learned by adding one example line and rerunning `learn.py`.
 
@@ -181,7 +181,7 @@ disassembled for the tables. No other tool of NXP takes part:
 * The first version of the tables (until 2026-12-23) asked NXP's disassembler `vspa-ds` for both and for the
   names of the operations. The present tables were learned again without it. On all 459273 single
   operations asked so far the old and the new table accept the same and give the same words, and a run with an
-  empty probe cache gives the committed tables.
+  empty probe cache gives the committed tables. (28 forms were added after that comparison; the others did not change.)
 * The kernels are preprocessed by the host's `cpp`.
 
 The operations to start from are those of two published kernel collections
@@ -192,11 +192,15 @@ learn from them. Two word lists are inputs:
 
 * `enums.json`: the names an operand can take (`S0mode`, `ror`, …), so that a sweep tries all of
   them and not only those the kernels use. Most are transcribed from the operand lists in the
-  instruction overview of NXP's VSPA-16SP instruction set manual (ISA v2.0). The groups `Rmode`,
+  instruction overview of NXP's VSPA-16SP instruction set manual (ISA v2.0,
+  [published](https://github.com/nxp-agentic-ai/vspa-agent-skills) under NXP's own licence). The groups `Rmode`,
   `Vmode` and `xtrm_*` were put together by hand, at first partly from `vspa-ds` output; every name in them
   is in the manual (checked 2026-12-23). The `S1` names without underscore are spellings
   vspa2-as takes too.
-* `keywords.txt`: the words an operand cannot use as a symbol. All names of `enums.json`, and
+* `keywords.txt`: the words that can be an operand of their own. Where no spelling of an operation takes
+  such a word, or `S0`, `S1`, `S2`, vspa2-as reads it as a label (`set.loop g9, S1, E1`, `jmp max`), and so
+  does `vspa-as`; only the S modes, the precisions, the nco registers and `H` are reserved (`check_directives.py`
+  has the cases). The list holds all names of `enums.json`, and
   `H`, `radix2`, `S0chs`, `S0conj`. The first version had also swept up 119 words that no
   operand has (`temp`, `order`, `i`, …), and a label of such a name did not assemble. Each of them was
   given to vspa2-as in `mv`, `jmp` and `add` (2026-12-23): it takes them as symbols (`r1` and `r2` as
@@ -205,8 +209,9 @@ learn from them. Two word lists are inputs:
 `forms/backend_forms.sx` holds the backend's forms; `forms/ip_forms.sx` the 3-operand indirect
 `mvip` spellings and `swbreak` (the llvm backend needs them; the only corpus kernel with the
 `mvip` forms has them in a part its build does not select). `forms/vra_forms.sx`: the VRA readers
-`mv.w`/`mv.h gX, [rS0]`, all `st.high`/`st.low` spellings and `xtrm` into a, g or both. `forms/more_forms.sx`: 34 forms that the two collections do
-not use.
+`mv.w`/`mv.h gX, [rS0]`, all `st.high`/`st.low` spellings and `xtrm` into a, g or both. `forms/more_forms.sx`: forms that the two
+collections do not use, among them the scalar loads and stores without offset or step (`ld g1, [a0]`). A one-register
+list without an offset (`ldm g1, [sp]`) is not learned.
 `corpus.py` needs the kernels' headers: `VSPA_SRC_ROOT`, the directory with checkouts of
 `la9310-wifi` and `la931x_vspa_common`, or `--headers DIR`. Without them many kernels keep
 unexpanded macros, and `learn.py` would sweep those as if they were symbols.
@@ -306,6 +311,12 @@ Observed on the corpus objects and on small probe sources; `check_elf.py` compar
   bytes. `encoding/check_directives.py` compares such sources with vspa2-as (the corpus has
   none; the Python twin `asm.py` does not have them).
 
+* The constant beside a symbol must fit the field, signed or unsigned: −2^(8n) ≤ c < 2^(8n) in assembler
+  units, with n = 3 bytes for the 19-bit fields, 4 for the 32-bit ones and `jmp`/`jsr`, 2 for the IPPU's
+  `jsr`, and the size of a data field. vspa2-as refuses the others, and so does `vspa-as` since 2026-12-23;
+  before, `ld g0, _s+4294967300` gave the relocation of `_s+4`.
+* A data constant that does not fit is cut to the field with a warning, as vspa2-as does it (`.byte 300` is
+  0x2c). It fits if its upper bits, of 64, are a zero or sign extension: −128 to 255 for `.byte`.
 * **Expression relocations** (measured 2026-12-21 with vspa2-as and vspa2-ld). A data word whose
   expression is more than `sym ± c` (`.word _x*2`, `_x<<1`, `_x - _y`, `(_x + 3)*2`) becomes a
   small stack program, every entry at the offset of the field, in this order:

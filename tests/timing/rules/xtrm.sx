@@ -52,6 +52,26 @@ _t:
     nop;
     mv g4, g3;              // expect T17-xtrm-use
     mv g4, g3;
+    set.xtrm signed, max, all, index, 32;
+    nop;
+    xtrm g3;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    mv g3, 1;               // expect T18-late-waw
+    nop;
+    nop;
+    nop;
+    xtrm g3;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    mv g3, 1;
     rts;
     nop;
     nop;

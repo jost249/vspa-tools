@@ -113,7 +113,7 @@ at K+5 and later with idle bundles in between, so V persists. SAU results (`rcp`
 |---|---|---|---|
 | T2-wr-before-first-op | warning | A wr with no AU op ≥ 4 bundles back (clean trace). `clr.au` counts as an op here (a wr 4 bundles later writes +0, as in the machine model). | Prolog junk. |
 | T2-wr-dup | warning | Two wr of the **same** mnemonic catch the same op; not reported when that op is `clr.au` (zeroing several registers, e.g. wifi `wds_au.sx`). | Writing one result twice can be deliberate (sigcond ddc8x:192). |
-| T2-wr-partial | warning | A wr catches an op that the next bundle continues with `rmac` / `cmac` / `mafac`: it writes a partial sum. | Rarely a deliberate intermediate. |
+| T2-wr-partial | warning | A wr catches an op that the next bundle continues with `rmac` / `cmac` / `mafac`: it writes a partial sum. | The timing is an ISS measurement. The severity is a judgement (rarely a deliberate intermediate): no public kernel here has the pattern. |
 | T2-sau-wr | warning | `wr.fn` not exactly 2 bundles after an SAU op, or with no SAU op before it. `nco` counts as an SAU op; its result stays until the next one (🧪 ISS, `oracle/probe_nco.py`: `wr.fn` at +2, +3, +4 all see it), so a `wr.fn` ≥ 2 bundles after an `nco` with no newer SAU op is not flagged. | For `rcp`/`rrt`/`srt`/`padd` the latency comes only from the ISA text, and whether their result persists is unverified. |
 | T2-op-no-wr | info | The op's result is replaced before any wr catches it. | Normal inside accumulation chains. |
 
@@ -208,9 +208,9 @@ Statement: a jump has 2 delay slots that always execute.
 | ID | Sev | Statement / evidence | Checker | Limits |
 |---|---|---|---|---|
 | T11-cc-setup | warning | Condition codes need 1 intervening bundle (ISA 03g Table 74). | A conditional instruction right after a compare, with no other compare 2–4 bundles back. Interleaved cmp pairs that read the older flags are a deliberate idiom (wifi, marked `lint:ok`). | Does not track which flags a compare sets. |
-| T12-lds-use | warning (error with `--strict`) | A scalar load's value is usable 4 bundles after the ld (ISS; ISA 03c). | A read of the target register 1–3 bundles after the scalar load. | Register aliases (g / a) are matched by name. |
+| T12-lds-use | warning (error with `--strict`) | A scalar load's value is usable 4 bundles after the ld (ISS; ISA 03c). | A read of a loaded register 1–3 bundles after the scalar load (`ld`, `ldh`, and every register of `ldm` and `popm`). The target of an op that works on its old value is read too (`sub g3, 1`, see below). | Register aliases (g / a) are matched by name. |
 | T13-done-pending | error | `done` must wait 3 bundles after a load and 1 after a store (ISA 03c §4.8.3). | Backwards scan from `done`. | |
-| T17-mpy-div-use | error | An `mpy` result is seen from the 4th bundle on, a `div`/`mod` result from the 7th: a reader 1–3 (`mpy`) or 1–6 (`div`/`mod`) bundles later reads the old value. Evidence: 🧪 ISS 2026-12-21, oracle read probe (`mv gX, gD` at d = 1–7: `mpy` old at d ≤ 3, new from 4; `div` old at d ≤ 6, new at 7; `ld` likewise old at d ≤ 3); BACKEND.md §5.3. | A read of the destination register on the unrolled traces; the walk stops at the next write of that register, a barrier or an unknown successor. Two-operand forms (`mpy g0, 6`) write their first operand. | Loads are left to T12-lds-use (a warning). Corpus (155 files): 2 hits, see the triage. |
+| T17-mpy-div-use | error | An `mpy` result is seen from the 4th bundle on, a `div`/`mod` result from the 7th, a `log2` result from the 2nd: a reader 1–3 (`mpy`), 1–6 (`div`/`mod`) or 1 (`log2`) bundles later reads the old value. Evidence: 🧪 ISS 2026-12-21, oracle read probe (`mv gX, gD` at d = 1–7: `mpy` old at d ≤ 3, new from 4; `div` old at d ≤ 6, new at 7; `ld` likewise old at d ≤ 3); BACKEND.md §5.3. | A read of the destination register on the unrolled traces; the walk stops at the next write of that register, a barrier or an unknown successor. Two-operand forms (`mpy g0, 6`) write their first operand and read it (see below). | Loads are left to T12-lds-use (a warning). Corpus (155 files): 2 hits, see the triage. |
 | T17-jump-reg | error | `jsr gX` / `jmp gX` read gX one bundle earlier than other readers: a plain write (`mv`, ALU) must be ≥ 2 bundles before, a `ld`/`mpy` ≥ 5, a `div`/`mod` ≥ 8. Evidence: 🧪 ISS 2026-12-21, oracle probe (`ld g3` → `jsr`/`jmp g3` at d = 1–7: old up to 4, new from 5; `mv g3, g4` → old at 1, new from 2; `mpy` → old up to 4; `div g3` → old up to 7, new from 8; `add g3` → old at 1, new from 2). A write to gX in the jump's delay slot 1 or 2 does not change the target (🧪 ISS, same probe: old in both; a write in the jump's own bundle does not assemble, both are opC). `jsr`/`jmp` through an `a` register and `ld aX` do not assemble. Rule tests: `tests/timing/rules/jump_reg.sx` (`check_rules.py`). | On the unrolled traces: a jump through the destination of a late op 1 … L bundles later, or through the destination of a plain write in the next bundle. | Corpus (155 files, 11 register jumps): 0 hits. |
 | T17-mvip-slow | error | A `mvip gX, #i` read of an IP word in the slow range 0x40..0xFF (byte offsets 0x100..0x3FF) reaches gX one bundle later than other reads: a reader in the next bundle sees the old gX. Evidence: ✅ silicon (a FECU status read) and 🧪 ISS 2026-12-21 (scratch probe: 0x40, 0x41, 0x80 old at +1, new at +2; 0x1a, 0x3f, 0x100 new at +1). | A read of gX 1 bundle after such a `mvip` with an immediate index, on the unrolled traces (`Classify`: a late result with L = 2). `mvip gX, [gZ]` is not checked (index unknown); jumps through gX and write-after-write are not measured and not reported. Rule test: `tests/timing/rules/mvip_slow.sx`. | |
 | T17-vra-read-use | error | `mv.w gX, [rS0]` / `mv.h gX, [rS0]` reach gX from the 2nd bundle on: a reader in the next bundle sees the old gX. The element is read late: a `ld.<Rmode>` commit or a `wr` into the line in the `mv.w`'s own bundle is already seen; a `set.VRAptr rS0` acts from the next bundle. Evidence: 🧪 ISS 2026-12-22, scratch probe (`mv g0, gX` at d = 1 old, 2 new; commit / `wr` at d = −1 old, 0 … 3 new; `set.VRAptr rS0` at d = 1 … 3 new). | A read of gX 1 bundle after the `mv.w`/`mv.h` on the unrolled traces (`Classify`: a late result with L = 2). Jumps through gX and write-after-write are not measured and not reported. Rule test: `tests/timing/rules/vra_read.sx`. | `mv.h` only at d = 1/2. |
@@ -223,7 +223,7 @@ Statement: a jump has 2 delay slots that always execute.
 | T17-sth-au | error | ISS and silicon differ (✅ one board, 2026-12-22: the chip does not do this). On the ISS: `sth` beside `rmad`, `rmac`, `mads` or `maf`: the AU op gives a wrong result (mostly 0); `cmad`, `cmac`, `clr.au` and the other stores are fine. Evidence: as above, control 7. | Every bundle. | 0 corpus hits. |
 | T17-ldhs-mads | error | `ldh.s` beside `mads`: on the ISS the `mads` computes `rmad`, so it is wrong where S0·S1 is negative; `ldh`, `ld` and the other AU ops are fine (🧪 ISS 2026-12-23, `tests/full/diff_mix.py --pairs`). Silicon not measured; `sth` beside an AU op, which looks alike, is fine there. | Every bundle. | 0 corpus hits. |
 | T17-ld-rvstep | error | ISS and silicon differ (✅ one board, 2026-12-22: the chip does not do this). On the ISS: `fill` / `mv.w` / `mv.h [rV]` beside `ld.<Rmode> Rn` or `clr Rn` exactly 3 bundles after a scalar load `ld` / `ldh gX, [aN]…`: rV keeps its pointer, the post-increment is lost (not at 4..8 bundles). Evidence: as above, control 8. | Not reported when rV is set again before its next use. | 0 corpus hits. |
-| T18-late-waw | error | A late result (`ld`/`ldh`/`mpy`: 4 bundles, `div`/`mod`: 7) lands after a younger write to the same register 1–2 (`ld`/`ldh`/`mpy`) or 1–5 (`div`/`mod`) bundles later and overwrites it. From 3 (6) bundles on, the younger write wins. Evidence: 🧪 ISS 2026-12-21, oracle WAW probe (`ld`, `ldh`, `mpy`, `div`, `mod`; `mv g3, 222` at d = 1–8; final value read back). | A write of the destination register 1 … L−2 bundles after the late op, on the unrolled traces; a younger late write counts with its own latency (a `ld` after a `ld` lands after it, 🧪 ISS 2026-12-22; `ld` or `mpy` 1–2 bundles after a `div` is overwritten). | `ldm` and vector loads are not tracked. Corpus (155 files): 0 hits. |
+| T18-late-waw | error | A late result (loads and `mpy`: 4 bundles, `div`/`mod`: 7) lands after a younger write to the same register 1–2 (`ld`/`ldh`/`mpy`) or 1–5 (`div`/`mod`) bundles later and overwrites it. From 3 (6) bundles on, the younger write wins. Evidence: 🧪 ISS 2026-12-21, oracle WAW probe (`ld`, `ldh`, `mpy`, `div`, `mod`; `mv g3, 222` at d = 1–8; final value read back). | A write of the destination register 1 … L−2 bundles after the late op, on the unrolled traces; a younger late write counts with its own latency (a `ld` after a `ld` lands after it, 🧪 ISS 2026-12-22; `ld` or `mpy` 1–2 bundles after a `div` is overwritten). | `ldm` and vector loads are not tracked. Corpus (155 files): 0 hits. |
 
 ### T19 — VRA address ranges
 
@@ -256,9 +256,45 @@ Statement: a jump has 2 delay slots that always execute.
 | SX-asm-macro | info | GNU-as macros: the file is not analysed. |
 | I-trace-cap | info | A trace hit the 200 000-bundle cap. |
 
-## Mutation test (`python3 -I tests/timing/mutate.py`)
+## Which ops read the register they write
 
-The numbers below are from a corpus of 157 files, larger than the 105 included here; a run on this tree gives other counts.
+`VspaModel/Timing/Targets.lean` has one row for each scalar op and number of operands: does the op use the old value of its target,
+and from which bundle on is its result seen. `noRow` there proves that no form of the assembler with a `g` or `a` target is left out.
+The rows are measured, not taken from a manual: 214 forms ran on the ISS behind a load of their own target, and the results were
+compared with the rows (🧪 ISS 2026-12-23, 0 differences; silicon not measured).
+
+- **Read**: the two-operand forms of `add`, `sub`, `rsub`, `and`, `or`, `xor`, `mpy`, `div`, `mod`, and `lfsr g, g`. They take the old value in
+  their own bundle, like any source: `ld g3, …` and three bundles later `sub g3, 1` works on the g3 from before the load. This
+  holds under a condition as well (`add.eq g3, 1`).
+- **Not read**: all forms with three operands, moves, loads. `ldh` replaces the whole register, and `mvip g, #i, mask` keeps no bit of the old value.
+- **A condition alone is no read.** An op whose condition is false (`mv.eq g3, 1`, `add.eq g3, g4, g5`) writes nothing. A load that is on its way
+  into the target lands as if the op were not there, so nothing stale stays in the register. When the condition is true, the
+  load overwrites the op's result 1 or 2 bundles after it, which T18-late-waw reports.
+
+## Findings in the kernels of `tests/timing/corpus`
+
+The 121 kernels give 2 errors and 91 warnings (2026-12-23). The two errors:
+
+- **vspa-lib/cycShiftFD.sx:53** (`div g5,g5,g1` then `mod g7,g5,g1` in the next bundle): the `mod`
+  reads the old g5, the dividend r0·2^16, which is what it wants: r1 = mod(r0·2^16, N_ZC) next to
+  c1 = div(r0·2^16, N_ZC). A deliberate use of the `div` latency, not a bug.
+- **wifi/wds_rx.sx:318** (`mpy g0, 6` at 312, `sub g4, g4, g0` 3 bundles later): without
+  `WDS_TAPS` the `sub` reads the old g0. A real bug in that kernel, confirmed on the ISS.
+
+Three warnings (T12-lds-use), all real bugs, confirmed on the ISS. The first two are reported since the target of a
+two-operand op counts as read:
+
+- **wifi/wds_rx.sx:319** (`ld g3, S(S_CV + 2)` at 313, `sub g3, 1` 3 bundles later): the `sub` works on the old g3. Again only
+  without `WDS_TAPS`.
+- **wifi/wifi_sta_pump.sx:906** (`ld g0, P(P_STALLS)` in the delay slot of the jump to `pl_stall`, `add g0, 1` 3 bundles later): the counter
+  gets the old g0 plus 1.
+- **wifi/wds_rx.sx:1177** (`ld g4, [g2]+2` in the delay slot of `jmp.ne cal` at 1183, `sl g4, g4, 1` 3 bundles later): each pass of the
+  loop works on the value from before the load.
+
+The other warnings are intended as far as they were looked at: prolog junk ("before-first"), Horner / repeated-cmad snapshot
+reuse, T7 old-content stores, double wr, wifi compare idioms, dead set.loops, and T1-rd-dead at a loop exit.
+
+## Mutation test (`python3 -I tests/timing/mutate.py`)
 
 The test applies seeded mutations (default seed 1, 3 per kind and file) to the corpus and
 counts findings that are **new** compared with the unmutated file. Move mutations that change
@@ -267,18 +303,18 @@ Set `MUTATE_SHOW_MISSES=1` to list the undetected mutants.
 
 | Mutation | Mutants | Error | Error + warning | Any |
 |---|---:|---:|---:|---:|
-| wr moved ±1 bundle | 345 | 4.3% | 82.0% | 100% |
-| rd group moved ±1 | 331 | 6.3% | 98.2% | 98.2% |
-| ld.<Rmode> moved ±1 | 309 | 68.3% | 79.6% | 82.8% |
-| nop in a ld → commit shadow dropped | 34 | 23.5% | 52.9% | 52.9% |
-| fnop added to a non-empty bundle | 427 | 100% | 100% | 100% |
-| set.Smode / set.prec moved next to its rd | 316 | 1.6% | 1.6% | 3.8% |
-| bundles between set.loop and loop_begin removed | 170 | 100% | 100% | 100% |
-| loop_begin dropped | 249 | 14.9% | 100% | 100% |
-| **Total** | 2181 | 41.0% | 79.0% | 82.6% |
+| wr moved ±1 bundle | 296 | 2.0% | 78.0% | 95.9% |
+| rd group moved ±1 | 290 | 2.1% | 98.6% | 98.6% |
+| ld.<Rmode> moved ±1 | 276 | 62.3% | 81.2% | 82.6% |
+| nop in a ld → commit shadow dropped | 11 | 54.5% | 63.6% | 63.6% |
+| fnop added to a non-empty bundle | 345 | 100% | 100% | 100% |
+| set.Smode / set.prec moved next to its rd | 284 | 1.1% | 1.1% | 3.2% |
+| bundles between set.loop and loop_begin removed | 141 | 100% | 100% | 100% |
+| loop_begin dropped | 223 | 19.3% | 100% | 100% |
+| **Total** | 1866 | 38.7% | 78.2% | 81.6% |
 
-Re-run 2026-12-20 after counting `clr.au` for the wr rules: identical numbers with the old and
-the new checker (the earlier 3.8 % / 79.3 % figures were a transcription slip).
+Measured on the 121 public kernels (2026-12-23). The first run (2026-12-20), on a larger set, had 2181 mutants
+and found 82.6 %.
 
 Round 2 (2026-12-20, seed 1) changed one row. Moving a mode set to 1 bundle before its rd
 is legal on the ISS: there is no stall, and the new mode applies from d = 1. So most of these

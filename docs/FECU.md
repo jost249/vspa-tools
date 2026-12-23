@@ -14,6 +14,7 @@ is right on the ISS and not tried on the chip. The model covers a command for on
 
 | Rules | A violation does this |
 |---|---|
+| `decode-limit` | none seen: the measured decodes had limits from 1 to 63 passes |
 | `queue-output` | the LDPC decoder computes and writes nothing (chip) |
 | `decode-no-deinterleaver`, `decode-no-descrambler`, `ldpc-decoder-on`, `dmem-interface` | the decode gives nothing or wrong bits (chip) |
 | `decode-sizes`, `read-count` | with a count too small the chip waits for ever. The ISS ends, with wrong bits |
@@ -25,9 +26,8 @@ is right on the ISS and not tried on the chip. The model covers a command for on
 
 The four mistakes that cost time on boards are examples in `Config.lean` and are refused by `decide`.
 
-Two cases are accepted with a warning: a start or end state over 31 (`decode-state-iss-differs`: the chip uses all six
-bits, the ISS drops the highest one), and punctured or padded decodes (`decode-not-on-chip`: right on the ISS, not seen
-on a chip).
+One case is accepted with a warning: a start or end state over 31 (`decode-state-iss-differs`: the chip uses all six
+bits, the ISS drops the highest one).
 
 Names and places of the registers and fields are those of the public header `vspa-lib/fecu/include/ipreg_fecu.h` in
 nxp-qoriq/la931x_vspa_common (BSD-3-Clause or GPL-2.0). The behaviour behind the rules was found with commands on the ISS

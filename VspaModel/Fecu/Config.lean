@@ -178,6 +178,8 @@ def bccEncode : List Rule := [
     | none => false⟩]
 
 def ldpcDecode : List Rule := [
+  -- the limits of the measured decodes: 1, 2, 5, 20 and 63
+  ⟨"decode-limit", none, [.ldpcConfig], fun s => 1 ≤ maxIterations.get s ∧ maxIterations.get s ≤ 63⟩,
   ⟨"queue-output", some (.chip, "2026-08-23"), [.ctrl], fun s => queueOutput.get s = 1⟩,
   ⟨"decode-no-deinterleaver", some (.chip, "2026-08-23"), [.bypass], fun s => noInterleaver.get s = 1⟩,
   ⟨"decode-no-descrambler", some (.chip, "2026-08-23"), [.bypass], fun s => noScrambler.get s = 1⟩,
@@ -191,18 +193,16 @@ def bccDecode : List Rule := [
   ⟨"decode-no-deinterleaver", some (.chip, "2026-11-22"), [.bypass], fun s => noInterleaver.get s = 1⟩,
   ⟨"decode-no-descrambler", none, [.bypass], fun s => noScrambler.get s = 1⟩,
   ⟨"viterbi-on", none, [.bypass], fun s => noViterbi.get s = 0⟩,
-  ⟨"decode-puncture", none, [.bccConfig, .puncMask, .sizes], fun s =>
+  ⟨"decode-puncture", some (.chip, "2026-12-23"), [.bccConfig, .puncMask, .sizes], fun s =>
     (punctureLength.get s, puncture.get s) ∈ punctures ∧ 2 * dataBits.get s % punctureLength.get s = 0⟩,
-  ⟨"decode-queue-output", none, [.ctrl], fun s => queueOutput.get s = 1⟩,
+  ⟨"decode-queue-output", some (.chip, "2026-12-23"), [.ctrl], fun s => queueOutput.get s = 1⟩,
   ⟨"decode-sizes", some (.chip, "2026-11-22"), [.sizes, .readCount, .numPad, .bccConfig, .puncMask], fun s =>
     padBits.get s < dataBits.get s ∧ readBits.get s = codedBits.get s ∧
       codedBits.get s = 2 * dataBits.get s / punctureLength.get s * (kept (puncture.get s) (punctureLength.get s)).length⟩]
 
-/-- What `vspa-check` warns of, though `accepts` takes the command. `none`: right on the ISS and not yet seen on a chip. `chip`: the chip is right, the
-ISS is not (4 of 14 recorded decodes of one board; the ISS drops the state's highest bit). -/
+/-- What `vspa-check` warns of, though `accepts` takes the command: the ISS drops the highest bit of the state, the chip does not (146 decodes with
+such states on one board). -/
 def cautions : List Rule := [
-  ⟨"decode-not-on-chip", none, [.config, .bccConfig, .puncMask, .numPad], fun s =>
-    encode.get s = 1 ∨ ldpc.get s = 1 ∨ ((punctureLength.get s, puncture.get s) = (2, 3) ∧ padBits.get s = 0)⟩,
   ⟨"decode-state-iss-differs", some (.chip, "2026-12-20"), [.config, .bccConfig], fun s =>
     encode.get s = 1 ∨ ldpc.get s = 1 ∨ (startState.get s < 32 ∧ endState.get s < 32)⟩]
 
@@ -236,11 +236,11 @@ theorem rules_reads (s : Regs) {r : Rule} (hr : r ∈ rules s) (t : Regs) (h : �
   simp only [common, ldpcCommon, bccCommon, encodeCommon, ldpcEncode, bccEncode, ldpcDecode, bccDecode, List.mem_cons,
     List.not_mem_nil, or_false] at key
   rcases key with (h1 | h1 | h1 | h1 | h1 | h1 | h1 | h1 | h1 | h1 | h1 | h1) | (h1 | h1 | h1) | h1 | (h1 | h1 | h1 | h1) |
-      (h1 | h1 | h1) | (h1 | h1 | h1 | h1 | h1 | h1) | (h1 | h1 | h1 | h1 | h1) | (h1 | h1 | h1 | h1 | h1 | h1) <;> subst h1 <;>
+      (h1 | h1 | h1) | (h1 | h1 | h1 | h1 | h1 | h1) | (h1 | h1 | h1 | h1 | h1 | h1) | (h1 | h1 | h1 | h1 | h1 | h1) <;> subst h1 <;>
     simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq] at h <;>
     simp only [Field.get, codeOf, codedLen, readHalves, writeHalves, outLen, encode, ldpc, clearPending, swReset, modulation, bandwidth,
       streams, bccEncoders, stride, transposeEn, dataBits, codedBits, padBits, puncture, punctureLength, startState, endState, repeatEn,
-      blockLength, rate, shortBits, repBits, noInterleaver, noViterbi, noBccEncoder, noScrambler, noLdpcEncoder, noLdpcDecoder,
+      blockLength, rate, maxIterations, shortBits, repBits, noInterleaver, noViterbi, noBccEncoder, noScrambler, noLdpcEncoder, noLdpcDecoder,
       noDmemInterface, seed, mode11b, readBits, srcAddr, srcKeep, dstAddr, dstRepeat, startType, queueOutput, firstSymbol, beforeLast,
       lastSymbol, h] <;> try rfl
 

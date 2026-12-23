@@ -73,7 +73,7 @@ _encode:
     rts;
     nop;
     nop;
-    // decodes of the convolutional code, 192 bits: rate 1/2, then rate 2/3, which nobody has seen on a chip
+    // decodes of the convolutional code, 192 bits: rate 1/2, then rate 2/3, both right on the ISS and on one chip
     .global _viterbi
 _viterbi:
     mv g0, 0x11000;
@@ -100,7 +100,7 @@ _viterbi:
     mvip 0xc4, g1, -1;
     mv g1, 288;
     mvip 0xcb, g1, -1;
-    mvip 0xd6, g0, -1;      // expect F1-fecu-command:warning
+    mvip 0xd6, g0, -1;
     // rate 1/2 again, from start state 32: the ISS takes 0
     mv g1, 0x018000c0;
     mvip 0xc1, g1, -1;

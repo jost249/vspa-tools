@@ -111,11 +111,41 @@ def matchForm (f : AsmForm) (sub : String → String) (lx : Array Lexeme) : Opti
 def subFor (ippu : Bool) (n : String) : String :=
   if ippu then ippuClass.getD n n else vcpuSub.getD n n
 
+def vcpuIndex : Std.HashMap (String × String × String) (Array Nat) := formIndex false
+
+/-- Words with a meaning of their own that vspa2-as also takes as a label where that meaning does not
+fit (`set.loop g9, S1, E1`, `jmp max`; each word asked in `jmp W`, 2026-12-23). The others are reserved:
+the g, a, R and r registers, `sp`, `H`, the modes `S0…`, `S1…`, `S2…`, the precisions and the nco registers. -/
+def labelRegs : List String := ["s0", "s1", "s2"]
+def labelWord (w : String) : Bool :=
+  ["s1realconj", "s1cplxconj", "s1r2cconj", "s1r2cim0", "s1r2cre0"].contains w ||
+    !(["h", "half", "half_fixed", "single"].contains w || w.startsWith "nco_" ||
+      ["s0", "s1", "s2"].any (fun m => w.startsWith m))
+
+/-- `vcpuCfg` with these words as symbols. -/
+def labelCfg : LexConfig :=
+  { regs := labelRegs.foldl (·.erase ·) vcpuCfg.regs,
+    keywords := Std.HashSet.ofList (vcpuKeywords.filter (!labelWord ·)) }
+
+/-- The operand lexemes of a micro-op. An operand word is a register or keyword if some spelling of the
+op takes it there, otherwise, if it may be one, a label. -/
+def lexOp (ippu : Bool) (syms : Syms) (op : String) : Array Lexeme :=
+  let (mn, args) := splitOp op
+  if ippu then lex ippuCfg syms args else
+  let lx := lex vcpuCfg syms args
+  let may := lx.any fun t => match t with
+    | .reg n => labelRegs.contains (lowerS n) | .id n => labelWord (lowerS n) | _ => false
+  let has (lx : Array Lexeme) : Bool :=
+    (vcpuIndex.getD (lowerS mn, skeleton lx, sigOf (fun r => vcpuClass.getD r r) lx) #[]).any
+      fun k => (matchForm asmForms[k]! (subFor false) lx).isSome
+  if !may || has lx then lx else
+  let lx' := lex labelCfg syms args
+  if has lx' then lx' else lx
+
 def candidates (idx : Std.HashMap (String × String × String) (Array Nat)) (ippu : Bool)
     (syms : Syms) (op : String) : Array Cand := Id.run do
-  let (mn, args) := splitOp op
-  let cfg := if ippu then ippuCfg else vcpuCfg
-  let lx := lex cfg syms args
+  let mn := (splitOp op).1
+  let lx := lexOp ippu syms op
   let cls := fun r => if ippu then ippuClass.getD r r else vcpuClass.getD r r
   let key := (lowerS mn, skeleton lx, sigOf cls lx)
   let mut out := #[]
@@ -128,7 +158,7 @@ def candidates (idx : Std.HashMap (String × String × String) (Array Nat)) (ipp
 
 /-- Holes (non-punctuation operands) of op that are relocated symbols. -/
 def symHoles (syms : Syms) (op : String) : List Nat :=
-  let lx := lex vcpuCfg syms (splitOp op).2
+  let lx := lexOp false syms op
   let holes := lx.toList.filter (fun t => match t with | .p _ => false | _ => true)
   (holes.zipIdx.filter (fun (t, _) => match t with | .sym _ _ => true | _ => false)).map (·.2)
 
@@ -320,6 +350,16 @@ def parseSecDecl (args : List String) : Except String SecDecl := do
 def warn (line : Nat) (s : String) : M Unit :=
   modify fun st => { st with warnings := st.warnings.push (line, s) }
 
+/-- What vspa2-as warns about in a data constant of `size` bytes that it cuts to the field: `v` has 64 bits
+there, and the bits above the field must be a zero or sign extension of it (measured, 2026-12-23). -/
+def truncated (size : Nat) (v : Int) : Option String :=
+  let hex (n : Nat) := "0x" ++ String.ofList (Nat.toDigits 16 n)
+  let u := (v % ((2 ^ 64 : Nat) : Int)).toNat
+  let m := 2 ^ (8 * size)
+  if v.natAbs ≥ 2 ^ 64 then some s!"bignum truncated to {size} bytes"
+  else if u < m || u ≥ 2 ^ 64 - m / 2 then none
+  else some s!"value {hex u} truncated to {hex (u % m)}"
+
 /-- Go to a section. Its attributes are fixed the first time: by its name, by what is stated, or
 the union of both; what a known name does not allow is taken as stated, with a warning. Different
 attributes later are ignored, with a warning. In IPPU mode an executable section is IPPU code. -/
@@ -382,9 +422,9 @@ def mention (n : String) : M Unit :=
   modify fun st => if st.seen.contains n then st else
     { st with seen := st.seen.insert n, order := st.order.push n }
 
-/-- The relocated symbols an operand text or expression mentions, left to right. -/
-def symsIn (cfg : LexConfig) (syms : Syms) (args : String) : List String :=
-  (lex cfg syms args).toList.filterMap fun t => match t with | .sym n _ => some n | _ => none
+/-- The relocated symbols a micro-op mentions, left to right. -/
+def symsIn (ippu : Bool) (syms : Syms) (op : String) : List String :=
+  (lexOp ippu syms op).toList.filterMap fun t => match t with | .sym n _ => some n | _ => none
 
 /-- The identifiers of an expression, left to right. -/
 def identsIn (e : String) : List String := Id.run do
@@ -663,6 +703,7 @@ def statement (line : Nat) (labels : List String) (s : String) : M Unit := do
       for e in splitTop arg do
         match evalExpr st.syms e with
         | .ok v =>
+          if let some m := truncated size v then warn line m
           let u := (v % ((2 ^ (8 * size) : Nat) : Int)).toNat
           out := out ++ (List.range size).map (fun k => ((u >>> (8 * k)) % 256).toUInt8)
         | .error err =>
@@ -683,8 +724,11 @@ def statement (line : Nat) (labels : List String) (s : String) : M Unit := do
       let fill ← match ps with
         | [_, f] => StateT.lift (evalExpr st.syms f)
         | _ => pure 0
+      -- a fill value that is cut makes the bytes data for vspa2-as; else `.space` alone writes no section
+      let cut := truncated 1 fill
+      if n > 0 then if let some m := cut then warn line m
       let ls ← takeLabels labels
-      pushItem (.data (List.replicate n.toNat ((fill % 256).toNat.toUInt8)) ls line [] true)
+      pushItem (.data (List.replicate n.toNat ((fill % 256).toNat.toUInt8)) ls line [] cut.isNone)
     else if [".ascii", ".asciz", ".string"].contains d then
       let mut out : List UInt8 := []
       for e in splitTop arg do
@@ -745,9 +789,8 @@ def statement (line : Nat) (labels : List String) (s : String) : M Unit := do
     return
   let ops := (s.splitOn ";").map trimS |>.filter (· != "")
   if ops.isEmpty then return
-  let cfg := if st.ippu then ippuCfg else vcpuCfg
   for op in ops do
-    for x in symsIn cfg st.syms (splitOp op).2 do mention x
+    for x in symsIn st.ippu st.syms op do mention x
   let ls ← takeLabels labels
   let b : BundleI := { ops, labels := ls, line, syms := st.syms }
   pushItem (if st.ippu then .ippu b else .bundle b)
@@ -1025,9 +1068,9 @@ def encodeBundle (ctx : Ctx) (b : BundleI) : Except String Nat := (·.1) <$> enc
 /-- `set.loop N, START, END` with two labels: END-START in words, plus one. -/
 def loopLengths (b : BundleI) (labels : Std.HashMap String Nat) : BundleI :=
   { b with ops := b.ops.map fun op =>
-      let (mn, args) := splitOp op
+      let mn := (splitOp op).1
       if !["set.loop", "setb.loop", "setc.loop"].contains (lowerS mn) then op else
-      let lx := (lex vcpuCfg b.syms args).toList
+      let lx := (lexOp false b.syms op).toList
       let syms := lx.filterMap (fun t => match t with | .sym n o => some (n, o) | _ => none)
       match syms with
       | [(n0, o0), (n1, o1)] =>
@@ -1177,7 +1220,7 @@ def relocType (ippu : Bool) (bit width : Nat) : Option (Nat × Int × Nat) :=
 /-- Relocations for the symbol operands of `op`, encoded by `c` with its code at bit `base`. -/
 def relocsOf (ippu : Bool) (syms : Syms) (offset : Nat) (op : String) (c : Cand) (base : Nat) :
     Except String (List Reloc) := do
-  let lx := lex (if ippu then ippuCfg else vcpuCfg) syms (splitOp op).2
+  let lx := lexOp ippu syms op
   let holes := lx.toList.filter (fun t => match t with | .p _ => false | _ => true)
   let f := asmForms[c.form]!
   let r := records[f.record]!

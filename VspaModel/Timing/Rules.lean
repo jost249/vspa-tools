@@ -558,14 +558,14 @@ def ruleScalar (c : Ctx) : RM Unit := do
           report c i "T11-cc-setup" .warning
             s!"conditional instruction right after the compare at line {c.line j}: it still sees the condition codes from before that compare (CCs need one intervening bundle, ISA 03g §4.19.3, Table 74)"
       | _ => pure ()
-    if let some r := bi.sload then
+    for r in bi.loads do
       if isRegTok r then
         for d in [1:4] do
           match c.fwd k d with
           | .bundle j =>
             if (c.info j).regReads.contains r then
               report c j "T12-lds-use" .warning
-                s!"reads {r} {d} bundle(s) after the scalar load at line {c.line i}; the loaded value is usable only 4 bundles after the ld (ISS-measured; ISA 03c: lands after 3 cycles)"
+                s!"reads {r}{asTarget (c.info j) r} {d} bundle(s) after the scalar load at line {c.line i}; the loaded value is usable only 4 bundles after the ld (ISS-measured; ISA 03c: lands after 3 cycles)"
               break
           | _ => pure ()
     if bi.done then
@@ -590,38 +590,40 @@ def vraReadInto (b : Bundle) (r : String) : Bool :=
     isVraRead st sf ins.operands && lowerS (trimS (ins.operands.headD "")) == r
 
 /-- T17/T18: oracle 🧪 ISS 2026-12-21 (BACKEND.md §5.3 for the reads; oracle WAW probe for the
-writes): an `mpy` result is seen from the 4th bundle on, a `div`/`mod` result from the 7th; an
-earlier reader sees the old value. A late result (`ld`/`ldh`/`mpy` L = 4, `div`/`mod` L = 7)
+writes): an `mpy` result is seen from the 4th bundle on, a `div`/`mod` result from the 7th, a `log2` result
+from the 2nd; an earlier reader sees the old value. The target of `sub g3, 1` is such a reader; the
+target of an op with a condition alone is not (`Targets.lean`). A late result (loads and `mpy` L = 4, `div`/`mod` L = 7)
 lands after a younger write to the same register 1 … L−2 bundles later, and overwrites it. -/
 def ruleLate (c : Ctx) : RM Unit := do
   for k in [0:c.size] do
     let some i := c.idx? k | continue
     for (r, L) in (c.info i).late do
       if !isRegTok r then continue
-      let isLd := (c.info i).sload == some r
+      let isLd := (c.info i).loads.contains r
       let vraRd := L == 2 && vraReadInto c.p.bundles[i]! r
       -- a slow-range `mvip` read (Classify; MACHINE.md "IP registers"); a VRA element read has
       -- the same L = 2, its readers get their own rule name
-      let slowIp := L == 2
-      let what := if isLd then "ld" else if vraRd then "mv.w/mv.h [rS0]" else if slowIp then "slow-range mvip read" else if L == 4 then "mpy" else "div/mod"
+      let log2 := L == 2 && c.p.bundles[i]!.insns.any fun ins => unslot (splitMnemonic ins.mnemonic).1 == "log2"
+      let slowIp := L == 2 && !log2
+      let what := if isLd then "ld" else if vraRd then "mv.w/mv.h [rS0]" else if slowIp then "slow-range mvip read" else if L == 4 then "mpy" else if log2 then "log2" else "div/mod"
       let mut d := 1
       -- `jsr gX` / `jmp gX` read gX one bundle earlier than other readers: walk one further
       while d ≤ L do
         match c.fwd k d with
         | .bundle j =>
           let bj := c.info j
-          if bj.jumpReg == some r && !slowIp then
+          if bj.jumpReg == some r && L > 2 then
             report c j "T17-jump-reg" .error
               s!"{if bj.jump.any (·.kind == .jsr) then "jsr" else "jmp"} through {r} {d} bundle(s) after the {what} at line {c.line i}, which writes it: a jump reads its register one bundle early and sees the result only from the {L + 1}th bundle on (oracle probe, ISS-measured 2026-12-21)"
           else if d < L && vraRd && bj.regReads.contains r then
             report c j "T17-vra-read-use" .error
-              s!"reads {r} {d} bundle(s) after the {what} at line {c.line i}, which writes it: a VRA element reaches {r} from the 2nd bundle on, so this reader sees the old value (ISS-measured 2026-12-22, docs/RULES.md)"
+              s!"reads {r}{asTarget bj r} {d} bundle(s) after the {what} at line {c.line i}, which writes it: a VRA element reaches {r} from the 2nd bundle on, so this reader sees the old value (ISS-measured 2026-12-22, docs/RULES.md)"
           else if d < L && !isLd && slowIp && bj.regReads.contains r then
             report c j "T17-mvip-slow" .error
-              s!"reads {r} {d} bundle(s) after the {what} at line {c.line i}: a read of IP words 0x40..0xFF reaches {r} one bundle later than other reads, so this reader sees the old value (ISS-measured 2026-12-21 and silicon, MACHINE.md \"IP registers\")"
+              s!"reads {r}{asTarget bj r} {d} bundle(s) after the {what} at line {c.line i}: a read of IP words 0x40..0xFF reaches {r} one bundle later than other reads, so this reader sees the old value (ISS-measured 2026-12-21 and silicon, MACHINE.md \"IP registers\")"
           else if d < L && !isLd && bj.regReads.contains r then
             report c j "T17-mpy-div-use" .error
-              s!"reads {r} {d} bundle(s) after the {what} at line {c.line i}, which writes it: the result is seen only from the {L}th bundle on, earlier readers see the old value (BACKEND.md §5.3, ISS)"
+              s!"reads {r}{asTarget bj r} {d} bundle(s) after the {what} at line {c.line i}, which writes it: the result is seen only from the {L}th bundle on, earlier readers see the old value (BACKEND.md §5.3, ISS)"
           -- a younger late write has its own latency: a `ld` after a `ld` lands after it
           let own := ((bj.late.find? (·.1 == r)).map (·.2)).getD 1
           if d + own < L && (bj.regWrites.contains r || bj.late.any (·.1 == r)) then
@@ -831,7 +833,7 @@ def ruleNcoSwap (c : Ctx) : RM Unit := do
         let b := c.info j
         if b.regReads.contains r then
           report c j "T14-nco-swap" .warning
-            s!"reads {r} {d} bundle(s) after `mv nco_phase, {r}` (line {c.line i}): that write is an exchange, {r} now holds the old phase look-ahead (accumulator + v), not the phase written; copy the phase to another register first if it is still needed ({ncoProbe})"
+            s!"reads {r}{asTarget b r} {d} bundle(s) after `mv nco_phase, {r}` (line {c.line i}): that write is an exchange, {r} now holds the old phase look-ahead (accumulator + v), not the phase written; copy the phase to another register first if it is still needed ({ncoProbe})"
           d := 65
         else if b.regWrites.contains r || (b.late.any (·.1 == r)) then d := 65
         else d := d + 1
@@ -907,9 +909,14 @@ def ruleXtrm (c : Ctx) : RM Unit := do
           let b := c.info j
           if b.regReads.contains r then
             report c j "T17-xtrm-use" .error
-              s!"reads {r} {e} bundle(s) after the xtrm at line {c.line i}: with N = {nv}, {ops.getD 2 "?"} mode and S2prec {p} its result is seen only from the {L}th bundle on, earlier readers see the old value (ISS-measured 2026-12-22, docs/RULES.md)"
+              s!"reads {r}{asTarget b r} {e} bundle(s) after the xtrm at line {c.line i}: with N = {nv}, {ops.getD 2 "?"} mode and S2prec {p} its result is seen only from the {L}th bundle on, earlier readers see the old value (ISS-measured 2026-12-22, docs/RULES.md)"
             e := L
-          else if b.regWrites.contains r || b.late.any (·.1 == r) then e := L
+          else if b.regWrites.contains r || b.late.any (·.1 == r) then
+            let own := ((b.late.find? (·.1 == r)).map (·.2)).getD 1
+            if e + own < L then
+              report c j "T18-late-waw" .error
+                s!"writes {r} {e} bundle(s) after the xtrm at line {c.line i} (result after {L} bundles): that result lands later and overwrites this one (ISS-measured 2026-12-23, tests/timing/target)"
+            e := L
           else e := e + 1
         | _ => e := L
 

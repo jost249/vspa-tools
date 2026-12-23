@@ -16,6 +16,7 @@
     python3 -I encoding/check_directives.py"""
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import tempfile
@@ -199,6 +200,46 @@ _tab:
     "ippu then .data": "    .ippu\n    nop;\n    .data\n    .long 1\n",
     "ippu then .text": "    .ippu\n    nop;\n    .text\n    .long 1\n",
 }
+# words with a meaning of their own as labels, where that meaning does not fit (Encode/Asm.lean, lexOp)
+LABEL_WORDS = ["S0", "S1", "S2", "s1", "max", "min", "even", "all", "index", "value", "signed", "normal",
+               "straight", "qam", "h2l", "R0r1", "R6R7l8", "radix2", "fft1", "padd", "S1realconj"]
+# (section, line, bytes of the field)
+OFFSETS = [(".section .text", f"{x};", n) for x, n in (
+    ("ld g0, _s+N", 3), ("ldh g0, _s+N", 3), ("st _s+N, g0", 3), ("st _s+N, 1", 3), ("sth _s+N, g0", 3),
+    ("mv a0, _s+N", 3), ("add a0, _s+N", 3), ("mv g0, _s+N", 4), ("cmp g0, _s+N", 4), ("add g0, _s+N", 4),
+    ("jmp _s+N", 4), ("jsr _s+N", 4), ("jmp.eq _s+N", 4))] + [(".ippu", "jsr _s+N;", 2)] + [
+    (".section .data", x, n) for x, n in ((".word _s+N", 4), (".long _s+N", 4), (".short _s+N", 2),
+                                          (".byte _s+N", 1), (".word -_s+N", 4), (".word _s-_t+N", 4),
+                                          (".short _s-_t+N", 2))]
+# data constants at and beyond the limits of the field: same bytes and the same warnings
+CONSTANTS = [f"{x} {v}" for x, n in ((".byte", 1), (".short", 2), (".2byte", 2), (".hword", 2), (".long", 4),
+                                     (".word", 4), (".int", 4), (".4byte", 4), (".quad", 8))
+             for m in (1 << (8 * n),)
+             for v in (m - 1, m, m + 44, -m // 2, -m // 2 - 1, 1 - m, -m, -m - 1, (1 << 64) - m // 2,
+                       (1 << 64) - m // 2 - 1, 1 << 64, -(1 << 64))]
+CONSTANTS += [".byte 1, 300, 2, 400", ".byte 200+100", ".short 0x12345", ".space 4, 255", ".space 4, 300",
+              ".zero 2, -129", ".skip 3, 256", ".space 0, 300"]
+RESERVED = ["R1", "sp", "rV", "H", "half", "single", "nco_k", "S0abs", "S1real1"]
+SECTIONS["loop between S1 and E1"] = """    .section .text
+_f:
+    set.loop g9, S1, E1;
+    nop;
+S1: nop; loop_begin;
+    ld.normal R0; rd S1;
+E1: nop; loop_end;
+    set.loop 7, S1, E1;
+    setB.loop g1, S1, E1;
+    jmp S1;
+    nop;
+    nop;
+    mv g0, S1;
+    set.xtrm signed, max, even, value, 32;
+    jmp S1+4;
+    mv a3, S2;
+"""
+for _w in LABEL_WORDS:
+    SECTIONS[f"label {_w}"] = f"    .section .text\n{_w}:\n    jmp {_w};\n    mv g0, {_w};\n    nop;\n    jsr {_w}+2;\n    nop;\n    nop;\n    jmp.eq {_w};\n"
+    SECTIONS[f"symbol {_w}"] = f"    .section .text\n    .globl {_w}\n    jsr {_w};\n    mv a0, {_w};\n"
 for _d in SECTION_DECLS:
     SECTIONS[f"data in {_d}"] = f"    .section {_d}\n    .long 1\n"
     SECTIONS[f"code in {_d}"] = f"    .section {_d}\n    .align 8\n{_RTS}"
@@ -380,6 +421,39 @@ def main() -> int:
             good = r.returncode != 0 and "as a relocation" in r.stderr
             print(f"refuse .word {e}: {'ok' if good else 'FAIL'}")
             ok &= good
+        for k, w in enumerate(RESERVED):
+            src = f"{_TXT}    jmp {w};\n"
+            r, _ = assemble(ours, [], src, d, f"wo{k}")
+            rn, _ = assemble(nxp.AS, nxp.AS_FLAGS, src, d, f"wn{k}")
+            good = r.returncode != 0 and "No version" in rn.stdout + rn.stderr
+            print(f"refuse the label {w}: {'ok' if good else 'FAIL'}")
+            ok &= good
+        bad = 0
+        for k, c in enumerate(CONSTANTS):
+            src = f"    .section .data\n    {c}\n"
+            r, o = assemble(ours, [], src, d, f"co{k}")
+            rn, on = assemble(nxp.AS, nxp.AS_FLAGS, src, d, f"cn{k}")
+            # vspa2-as repeats the warning for every byte `.space` fills, ours gives it once
+            w, wn = ([m[1] for m in re.finditer(r":\d+: [Ww]arning: (.*)", x.stdout + x.stderr)] for x in (r, rn))
+            if c.split()[0] in (".space", ".skip", ".zero"):
+                wn = wn[:1]
+            if on is None or o != on or w != wn or r.returncode != rn.returncode:
+                bad += 1
+                print(f"constant {c}: FAIL (ours {w}, vspa2-as {wn}, same object {o == on})")
+        print(f"data constants: {len(CONSTANTS) - bad}/{len(CONSTANTS)} as vspa2-as {'ok' if not bad else 'FAIL'}")
+        ok &= not bad
+        # the constant beside a symbol: the last ones that fit give the same object, the next are refused
+        for k, (head, line, n) in enumerate(OFFSETS):
+            m, why = 1 << (8 * n), ""
+            for v, fits in ((-m, True), (m - 1, True), (-m - 1, False), (m, False), (-2 * m, False),
+                            ((1 << 32) + 4, False), (-(1 << 32) - 4, False)):
+                src = f"    {head}\n    {line.replace('+N', f'{v:+d}')}\n"
+                r, o = assemble(ours, [], src, d, f"fo{k}_{v}")
+                _, on = assemble(nxp.AS, nxp.AS_FLAGS, src, d, f"fn{k}_{v}")
+                if (o is not None) != fits or o != on or (not fits and "does not fit" not in r.stderr):
+                    why += f" {v}"
+            print(f"offset limits of {line}: {'ok' if not why else 'FAIL at' + why}")
+            ok &= not why
         ok &= linked(ours, d)
         r2, _ = assemble(ours, [], SRC + "\t.frobnicate\t1\n", d, "bad")
         good = r2.returncode != 0 and "unsupported directive" in r2.stderr

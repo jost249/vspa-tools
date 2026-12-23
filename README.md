@@ -3,7 +3,7 @@
 Two command-line tools for the VSPA2 vector DSP of the NXP LA9310 (16 AU), written in
 [Lean 4](https://lean-lang.org):
 
-- **`vspa-as`** assembles `.sx` files into object files. On all 110 kernels and test sources here its objects are
+- **`vspa-as`** assembles `.sx` files into object files. On all 126 kernels and test sources here its objects are
   byte-identical to those of NXP's `vspa2-as`.
 - **`vspa-check`** finds pipeline hazards in hand-written `.sx` kernels that the assembler accepts
   without a message: a `wr` in the wrong bundle, an operation that reads an old `rd`, a lost load, a wrong loop size.
@@ -35,7 +35,8 @@ lake exe vspa-check -DNLINES=32 kernel.sx
 
 An intended warning is silenced with `// lint:ok <reason>` on its line. Errors cannot be silenced.
 The checker follows straight-line code, hardware loops and short windows across jumps to labels. It
-does not follow calls or `#include`. No finding is no proof that a kernel is right.
+does not follow calls or `#include`. It counts the target of two-operand instructions (`sub g3, 1`) as read; the first
+release did not and missed a load still in flight there. No finding is no proof that a kernel is right.
 
 | Document | Content |
 |---|---|
@@ -45,10 +46,8 @@ does not follow calls or `#include`. No finding is no proof that a kernel is rig
 
 ## Limits
 
-- `vspa-as` knows the instruction shapes of its learning sources (436 VCPU and 24 IPPU forms), not the
+- `vspa-as` knows the instruction shapes of its learning sources (464 VCPU and 24 IPPU forms), not the
   whole instruction set. It reports an error for others. ENCODING.md says how to add one.
-- `vspa-as` cuts a data constant that is too large (`.byte 300`) to the same bytes as `vspa2-as`, but without its warning.
-- It refuses labels named like an operand keyword (`max`, `S1`).
 - Linking and simulation still need NXP's tools.
 - Only the 16-AU single-precision VSPA2 of the LA9310.
 
@@ -67,7 +66,7 @@ The scripts `encoding/check_*.py` compare with `vspa2-as` and need NXP's toolcha
 
 - **Encoding tables:** learned from the output of NXP's assembler `vspa2-as` (toolchain 14.00 beta, a public NXP
   download; NXP's software list names it as a GNU assembler under GPL-3.0-or-later). Its source was not used. The first
-  version of the tables also used NXP's disassembler; the present tables were learned again without it. See
+  version of the tables also used NXP's disassembler; the present tables were learned again without it (28 forms were added later in the same way). See
   ENCODING.md, section 7.
 - **Operand names:** mostly from the operand lists in NXP's VSPA-16SP instruction set manual, public in
   [vspa-agent-skills](https://github.com/nxp-agentic-ai/vspa-agent-skills) under NXP's own licence, which is not an

@@ -28,6 +28,40 @@ _more_forms:
     ld.br [a0]+a1;
     st.llr8 [a0]+a1;
     st.high [a0]+1, g0;
+    // scalar loads and stores without an offset or a step
+    ld g1, [a0];
+    ld g1, [g0];
+    ld.laddr g1, [a0];
+    ld.laddr g1, [g0];
+    ld.u g1, [a0];
+    ld.u g1, [g0];
+    ldh g1, [a0];
+    ldh g1, [g0];
+    ldh.s g1, [a0];
+    ldh.s g1, [g0];
+    ldhS.s g1, [a0];
+    ldhS.s g1, [g0];
+    ldS g1, [a0];
+    ldS g1, [g0];
+    ld g1, [sp];
+    ld.u g1, [sp];
+    ldh g1, [sp];
+    ldh.s g1, [sp];
+    ldS g1, [sp];
+    ld a1, [sp];
+    ld.u a1, [sp];
+    st [a0], g1;
+    st [g0], g1;
+    st.laddr [a0], g1;
+    st.laddr [g0], g1;
+    sth [a0], g1;
+    sth [g0], g1;
+    stS [a0], g1;
+    stS [g0], g1;
+    st [sp], g1;
+    sth [sp], g1;
+    stS [sp], g1;
+    st [sp], a1;
     // vector rows
     ld.l2l R0;
     ld.replace_h R0;
@@ -36,6 +70,7 @@ _more_forms:
     // row pointers
     mv.h [rV], g0;
     mv.w [rV], 1;
+    mv.h [rV], 1;
     set.VRAincr 1, 2, 3, 4, 5;
     // three words for the S0 and S1 modes
     set.Smode S0chs, S0straight, S1real1;
