@@ -1,0 +1,2048 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// wifi_sta_pump.sx -- main, mailbox, pump and platform calls of the single station image in hand assembly
+// (VSPA2 scalar code). C reference: src/wifi_sta_img.c + overlay/Sources/_main.c (-DWSTA_C=1 builds them
+// instead: same structure, same names). Data (control block, ADC ring, pump state) is defined in
+// src/wifi_sta_img.c. Conventions and size rules: kernels/wifi_sta/src/wsta_asm.sx.
+//
+//   main          boot handshake (kept from NXP's _main.c: the la9310shiva driver depends on it), then forever:
+//                 mailboxes (ping 0x0A, DONE_SWRESET 0x10, anything else NACK), wifi_sta_img_poll
+//   poll          ctrl changes (RUN / TX: rare, out of line), station on / off (RX), ADC overrun -> in-image
+//                 restart, segment completion -> clock tie, read-ahead, /4 decimation, wsta_segment; else an
+//                 idle pass: read-ahead, wsta_service
+//   platform      wsta_now80, wsta_dac, wsta_xfer (kernels/wifi_sta/include/wsta.h), wr_topup
+//                 (the front end's yield hook)
+// Nothing here uses g8..g11 / a12..a15 or the stack.
+#include "wsta_layout.h"
+#include "wtx_layout.h"                 // (XS_DC: wtxStateT.dc, once kernels/wifi_tx has the per-sample tx_dc term)
+#if defined(WSTA_LDIMG) || defined(WSTA_LDDESC)
+#include "wsta_ldimg.h"                 // (-DWSTA_LDIMG=1: the station's start state is the M4 loader's DMEM image)
+#endif
+#ifndef WSTA_LDIMG
+#define WSTA_LDIMG 0
+#endif
+#if WSTA_LDIMG && (WSTA_PHY_B || WSTA_M4BOOT || defined(WSP_XP) || defined(WSP_SETTLE_A) || WSP_M4RXSEL || WSP_HOSTK)
+#error "WSTA_LDIMG: the b/g product pump only"
+#endif
+// -DWSTA_LDIMG=1, phase 2b (docs/PH2B.md, VSPA_2KB_PLAN.md items A1, N, M, S): the M4 loader's one-shot lifecycle. Each
+// item has its own switch (default on with WSTA_LDIMG; =0 for the per-item byte ladder of docs/PH2B.md):
+//   WSP_1SHOT (A1)   RUN / TX / IQSWAP / TXSWAP / NODEC are start parameters the loader wrote into the control block
+//                    while the core was parked; main arms TX (DAC FIFO flush + reset command) BEFORE the RX stream
+//                    (docs/M4_LOADER.md 3: TX switched on next to a running arm wedged the stream), then the stream;
+//                    the poll's ctrl decode, ctl_change and rx_restart are gone. A stop or restart is park + load + wake.
+//                    The words they wrote are image words: magic, W_LEAD (start parameter tx_lead), _wsta_zero and
+//                    wifi_tx's DC term (start parameter tx_dc); W_T80_0 is the clock tie's at the first completion.
+//   WSTA_M4ON (N)    the station is on from the stream's first segment: no rx_on tests (rx_on = 1 is an image word)
+//   WSTA_M4MBOX (M)  park-only mailbox: the first word after a start is the boot / wake word (0x70 -> 0xF0700000, 0;
+//                    anything else -> tag, 1); every later word, on either mailbox, parks the core (answer 0, 1)
+//   WSTA_M4STOP (S)  minimal park: the AXIQ RX and TX FIFOs off, no channel stop (the loader aborts every channel)
+#if WSTA_LDIMG
+#ifndef WSP_1SHOT
+#define WSP_1SHOT 1
+#endif
+#ifndef WSTA_M4ON
+#define WSTA_M4ON WSP_1SHOT
+#endif
+#ifndef WSTA_M4MBOX
+#define WSTA_M4MBOX 1
+#endif
+#ifndef WSTA_M4STOP
+#define WSTA_M4STOP 1
+#endif
+#if WSTA_M4ON && !WSP_1SHOT
+#error "WSTA_M4ON (N) needs the one-shot lifecycle (WSP_1SHOT, A1)"
+#endif
+#else
+#define WSP_1SHOT WSTA_M4BOOT
+#endif
+// -DWSTA_M4TX=1 (make M4TX=1, docs/PH3.md, VSPA_2KB_PLAN.md phase 3): the M4 is the TX manager. Its kick (a new TX
+// command next to the config words) is NOT a mailbox word -- with M every later mailbox word parks the core -- but bit 0
+// of HOST_VCPU_FLAGS1 (VSPA IP register 0x20 >> 2; the M4 sets it, the VCPU clears it by writing 1, vspa-sdk host.h):
+// WSP_M4KICK, read once per segment before wsta_segment: set = this segment's tick refreshes the config (and the TX
+// command) instead of waiting for the 16-segment count. No interrupt, no GO enable.
+#ifndef WSTA_M4TX
+#define WSTA_M4TX 0
+#endif
+#ifndef WSP_M4KICK
+#define WSP_M4KICK WSTA_M4TX
+#endif
+#if WSP_M4KICK && !WSTA_M4ON
+#error "WSP_M4KICK: the one-shot station (WSTA_LDIMG, WSTA_M4ON) only"
+#endif
+#ifndef WSTA_FIRE
+#define WSTA_FIRE 0
+#endif
+#ifndef WSP_HOSTK
+#define WSP_HOSTK 0
+#endif
+#ifndef WSP_NOCLR
+#define WSP_NOCLR 0
+#endif
+#ifndef WSP_ISS
+#define WSP_ISS 0
+#endif
+#ifndef WMAC_M4KICK
+#define WMAC_M4KICK 0
+#endif
+#ifndef WSP_M4RXSEL
+#define WSP_M4RXSEL 0
+#endif
+#if WSP_M4RXSEL
+#define _wsp_rst _wsp_rdctrl + 2   /* (draft: a fifth word next to the four) */
+#endif
+
+#define P(k)    _wifi_probe + 2 * (k)
+#define W(k)    _wsta + 2 * (k)
+
+// control block words (include/wifi_sta_img.h)
+#define P_MAGIC 0
+#define P_TAG 1
+#define P_LOOPS 3
+#define P_SEGS 4
+#define P_POSTED 5
+#define P_OVR 6
+#define P_STATE 11
+#define P_RX_INDEX 12
+#define P_CTRL 13
+#define P_LAG_MAX 14
+#define P_CANARY 20
+#define P_DDR_BASE 22
+#define P_TX_LEAD 23
+#define P_SEED 24
+#define P_RX_ON 25
+#define P_TX_FIFO_ON 26
+#define P_DAC_FULL 29
+#define P_CLK_OFF 32
+#define P_STALLS 16                 // stream re-arms by the stall watchdog (pl_stall)
+#define P_TOPUPS 15                 // (802.11b build) completions reaped inside a push
+#define P_XVAR 17                   // (experiment build, -DWSP_XP=1) variant bits XV_*
+#define P_XARM 18                   // (experiment build) re-arm every xarm processed segments
+#define P_ARMS 19                   // (802.11b build) stream arms
+#define P_LOSSES 27                 // (802.11b build) merged completions seen by the clock
+#define P_DMAX 37                   // (802.11b build) their largest lateness
+#define P_CAP_EP 43                 // -DWSP_CAP=1 (diagnostics build): capture of the decimated stream, see cap_seg
+#define P_CAP_SEGS 44
+#define P_CAP_COUNT 45
+#define P_CAP_SEG0 46
+#define P_CAP_NW0 47
+#define P_CAP_LATE 48
+#define P_TX_DC 49                  // host: the DAC idle word (SM16 I | Q << 16, the LO-leak null; 0 = zeros), read at TX on
+// -DWSP_PROF=1 / 2 (the profile build, its own tag 0x57530091; never the product, docs/W8_OVERRUNS.md): per segment
+// pass (poll top to the next poll top: the time between two looks at the RX completion bit) control-block words that
+// the b/g pump leaves unused otherwise, read by the host after RX off (sta_ctl.py session --end-rx-off):
+#define P_PR_MRG 18                 // reads that landed under the completion bit of another one (merges: the landed
+                                    // count rose by more than one at a completion)
+                                    // wsp_prof[0..7] (src/wifi_sta_img.c): segment passes by length, bins of 256 samples
+                                    //   (3.2 us), the last >= 1792; wsp_prof[8 + i]: passes >= 512 samples (one segment)
+                                    //   by the state at their start, i = FE state | decoder open << 2 | DSSS busy << 3
+                                    //   (FE: 0 search, 1 timing, 2 LTF, 3 symbols; decoder open = wsta o_open; DSSS busy =
+                                    //   its state is not search)
+#ifndef PROF_LONG
+#define PROF_LONG 512               // (PROF=2: the table counts passes of at least this many samples)
+#endif
+#define P_PR_TOP 46                 // (scratch) the clock at the last poll top
+#define P_PR_KEY 47                 // (scratch) the key of the pass in work, 0 = an idle pass
+#define P_PR_PD 48                  // (scratch) the landed count at the previous poll
+                                    // (+ P_LOSSES 27: completions >= 495 late, P_DMAX 37: the largest lateness)
+#define WR_RUNNING 1
+#define WR_ARM_FAILED 3
+#define CTRL_RUN_B 0
+#define CTRL_IQSWAP_B 2
+#define CTRL_NODEC_B 4
+#define CTRL_RX_B 5
+#define CTRL_TX_B 9
+#define CTRL_TXSWAP_B 10
+
+// VSPA IP registers (vspa-sdk chip-la9310.h; numbers as the C reference compiles them). W_DMA_COMP / W_DMA_XFRERR
+// are the write-1-to-clear side of R_DMA_COMP / R_DMA_XFRERR and Q_DMA_* their reads in the two FIFO-reset waits:
+// the same register on silicon.
+#if !WSP_ISS
+#define R_SWVER      0x1
+#define R_CONTROL    0x2            // bit 0 host clear, bits 20 / 21 mailbox event clear, 24 / 25 mailbox enable
+#define R_A011455    0x9
+#define R_CYC_CTRL   0x26
+#define R_CYC_LSB    0x27
+#define R_DMA_DMEM   0x2c
+#define R_DMA_AXI    0x2d
+#define R_DMA_CNT    0x2e
+#define R_DMA_CTRL   0x2f
+#define R_DMA_ABORT  0x30
+#define R_DMA_COMP   0x32
+#define W_DMA_COMP   0x32
+#define R_DMA_XFRERR 0x33
+#define W_DMA_XFRERR 0x33
+#define Q_DMA_COMP   0x32           // (the same two registers where a FIFO-reset command is waited for)
+#define Q_DMA_XFRERR 0x33
+#define R_DMA_CFGERR 0x34
+#define R_DMA_GO     0x36
+#define R_DMA_FIFO   0x37           // bit = the channel takes a command
+#define R_ENTRY      0x60
+#define R_AXIQ_SR0   0x140
+#define R_AXIQ_CR0   0x164          // RX FIFO f: field shift 8 f: 1 enable, 8 IQ swap, 0x10 clear errors
+#define R_AXIQ_CR3   0x167          // TX FIFO 0: the same fields at shift 0
+#define R_OUT0_MSB   0x190          // mailbox b: + 2 b; LSB + 1
+#define R_IN0_MSB    0x194
+#define R_MBOX_STAT  0x198          // bits 2 / 3: mailbox 0 / 1 valid
+#define R_M4KICK     0x8            // HOST_VCPU_FLAGS1 (bit 0: the M4's TX kick; write 1 clears)
+#define W_M4KICK     0x8
+#else
+// ISS harness (firmware/wifi_sta/iss/pump_iss.c, make -C firmware/wifi_sta iss-pump): the simulator has no DMA,
+// AXIQ or mailbox peripheral, and a write to the DMA command register stops it. This build is the same code,
+// instruction for instruction, with those registers moved to IP registers the simulator stores (0x0a, 0x1a, 0x1b,
+// 0x20..0x23, 0x104, 0x1c5, 0x160..0x173, found by scanning its IP space: a full 32-bit write reads back and
+// has no other effect); the harness is the peripheral behind them. The w1c and the
+// read side of the two status registers are separate there, so that the harness sees what was cleared.
+#define R_SWVER      0x1
+#define R_CONTROL    0x1a
+#define R_A011455    0x0a           // (0x0a: a sink for the registers the harness does not look at)
+#define R_CYC_CTRL   0x0a
+#define R_CYC_LSB    0x16c
+#define R_DMA_DMEM   0x20
+#define R_DMA_AXI    0x21
+#define R_DMA_CNT    0x22
+#define R_DMA_CTRL   0x23
+#define R_DMA_ABORT  0x104
+#define R_DMA_COMP   0x160
+#define W_DMA_COMP   0x166
+#define R_DMA_XFRERR 0x161
+#define W_DMA_XFRERR 0x1c5
+#define Q_DMA_COMP   0x16d          // (a FIFO-reset command completes at once in the harness)
+#define Q_DMA_XFRERR 0x16e
+#define R_DMA_CFGERR 0x0a
+#define R_DMA_GO     0x0a
+#define R_DMA_FIFO   0x162
+#define R_ENTRY      0x1b
+#define R_AXIQ_SR0   0x163
+#define R_AXIQ_CR0   0x164
+#define R_AXIQ_CR3   0x167
+#define R_OUT0_MSB   0x16f
+#define R_IN0_MSB    0x168
+#define R_MBOX_STAT  0x165
+#define R_M4KICK     0x173          // (the harness sets it for one segment: iss/m4tx_iss.h)
+#define W_M4KICK     0x173          // (an ISS register only stores: the harness clears the flag two segments later; NOT the
+                                    //  sink 0x0a, which the pump reads back as DMA_GO / CFGERR: a 1 there stalls the queue)
+#endif
+// 802.11b build (-DWSTA_PHY_B=1): the reap. Silicon: the DMAC latches ONE
+// completion bit per channel while it queues two commands; a read that lands while the bit is still set is merged
+// into it and its completion is lost for good -- the pump then believes one more read is outstanding than really is,
+// its read-ahead shrinks by one for the rest of the stream, and the third such loss leaves no read posted: ERROVER.
+// Any pass longer than one segment (6.4 us) between two looks at the bit does it, and the DSSS push alone reaches
+// that. So the bit is looked at (reaped: cleared and counted in wsp_land) at the top of every poll AND in the DSSS
+// receiver's yield before every work unit (wr_reap), and a segment is processed when wsp_land > segs, whoever saw
+// it land. A completion seen >= 495 samples later than the stream's earliest tie is counted in `losses` (P_LOSSES:
+// with the reap it should stay 0; without it, it is the silicon witness of the merge).
+#ifndef WSP_REAP
+#if WSTA_PHY_B
+#define WSP_REAP 1
+#else
+#define WSP_REAP 0
+#endif
+#endif
+// Experiment build (make STA_PHY=b XP=1: -DWSP_XP=1, its own tag; never the product): word 17 xvar selects at run
+// time, without a rebuild,
+#define XV_NOREAP_B  0              //   bit 0: no reap in the yield (the W6 behaviour: the poll alone looks at the bit)
+#define XV_GAPEN_B   1              //   bit 1: >= 100 bundles before each of the four AXIQ_CR0 writes after the FIFO reset
+#define XV_GAPDIS_B  2              //   bit 2: >= 100 bundles before the AXIQ_CR0 disable (and the FIFO-reset command)
+#define XV_QUIET_B   3              //   bit 3: quiesce first: FIFO disable + channel abort, wait for DMA_XRUN_STAT = 0,
+                                    //          then the ring clear (~2 600 cycles) before the arm (the wifi_rx order)
+#define XV_STARVE_B  4              //   bit 4: the xarm test starves the stream instead of re-arming it (an overrun,
+                                    //          then the in-image overrun restart: the arm after ERROVER)
+// and word 18 xarm != 0 re-arms the running stream every xarm processed segments (the arm-wedge test: a wedge is
+// a stall, counted in word 16; arms in word 19).
+#if !WSP_ISS
+#define R_DMA_XRUN   0x35           // DMA_XRUN_STAT
+#else
+#define R_DMA_XRUN   0x16e          // (ISS: reads 0 after... the harness never runs the experiment build)
+#endif
+#ifndef NOW80
+#define NOW80 _wsta_now80           // (the harness sets its clock register before this call: -DNOW80=...)
+#endif
+#ifndef WSP_DECIM
+#define WSP_DECIM _wsp_decim_p      // (the harness: its bench_decim, which calls the C entry _wsp_decim)
+#endif
+#ifndef POLL
+#define POLL _wifi_sta_img_poll     // (the harness's control point around every poll of the main loop)
+#endif
+#ifndef WR_CANARY
+#define WR_CANARY _wr_canary        // (the one-shot harness: a control point at every stream arm, iss/pump_wrap.sx)
+#endif
+
+#define CH_HRD  0x8
+#define CH_DAC  0xB
+#define CH_HWR  0xC
+#define HOST_MASK 0x1100
+#define DAC_MASK  0x800
+#define DAC_AXI   0x4400B000
+#define RX_AXI    0x44001000
+#define DMAC_RD_HOST   0x008        // DMAC_RD | 8
+#define DMAC_WR_HOST   0x60C        // DMAC_WR | 0xC
+#define CH_CAP  0xD                 // -DWSP_CAP=1: capture writes
+#define CAP_MASK 0x2000
+#define DMAC_WR_CAP    0x60D        // DMAC_WR | 0xD
+#define DMAC_DAC       0x10F0B      // DMAC_FIFO | DMAC_WRC | 0xB
+#define DMAC_DAC_RESET 0x8F0B       // DMAC_FIFO_RESET | DMAC_WRC | 0xB
+#define DMAC_RX        0x10900      // DMAC_RDC | DMAC_FIFO | channel
+#define DMAC_RX_RESET  0x8F00       // DMAC_FIFO_RESET | DMAC_RD | DMAC_WRC | channel
+#define SPIN_LIMIT     2000000
+#define STALL_PASSES   20000        // idle poll passes without a completed segment: the stream is re-armed (>= 2 ms)
+#define RUN_AHEAD      3
+#define RING_SEGS      5
+#define SEG_HW         1024         // halfwords per 512-sample segment
+#define SEG_BYTES      2048
+#define DEC_DELAY      46
+
+    .section .text
+
+// ---------------------------------------------------------------------------------------------
+// void main(void)
+    .global _main
+    .type _main, @function
+_main:
+    mv g2, -1;                      // (all ones: the masked writes below set their masked bits)
+    mv g7, 0;
+    mvip R_A011455, g2, 0x10;       // without it DMA status polling wedges
+    mvip R_SWVER, 0x20002;
+    mvip R_CYC_CTRL, g2, 0x80000000;    // cycle counter on
+    mvip R_OUT0_MSB, 0xF1000000;    // boot: post 0xF1000000 ...
+    mvip R_OUT0_MSB + 1, g7;
+#if WSTA_M4MBOX && WSTA_LDIMG
+// Park-only mailbox protocol (item M): the first word after the start (either mailbox) is the boot / wake word: the
+// vendor's boot word 0x70 is answered 0xF0700000, 0 (la9310shiva), anything else (the M4 loader's wake, a ping) the
+// image's tag, 1 (wmac_ld.c checks it); every later word parks the core and is answered 0, 1. Liveness is the status
+// block's mirror, never a mailbox word.
+mn_wait:
+    mvip g0, R_MBOX_STAT, 0xC;      // ... wait for a mailbox word ...
+    cmp g0, 0;
+    nop;
+    jmp.eq mn_wait;
+    nop;
+    nop;
+    jsr mb_take;                    // -> g1 = its MSB, g2 = its OUT register (MSB) (keeps g3, g5, g7)
+    ld g3, P(P_TAG);
+    mv g5, 1;
+    sr g1, g1, 24;
+    cmp g1, 0x70;
+    mv g6, g2;
+    mv.eq g3, 0xF0700000;           // (the flags of cmp g1, 0x70)
+    mv.eq g5, g7;
+    mvip [g6], g3;
+    add g6, 1;
+    mvip [g6], g5;
+#elif WSTA_M4MBOX
+// Park-only mailbox protocol (r2k_boot prototype): the first word after the start (either mailbox) is the boot /
+// wake word and is answered 0xF0700000, 0; every later word parks the core and is answered 0, 1. No ping: the
+// loader checks the control block (tag, moving loop counter in the status mirror).
+mn_wait:
+    mvip g0, R_MBOX_STAT, 0xC;      // ... wait for a mailbox word ...
+    cmp g0, 0;
+    mv g5, 0xF0700000;
+    jmp.eq mn_wait;
+    nop;
+    nop;
+    jsr mb_take;                    // -> g2 = its OUT register (MSB)
+    nop;
+    nop;
+    mvip [g2], g5;
+    add g2, 1;
+    mvip [g2], g7;
+#else
+mn_wait:
+    mvip g0, R_MBOX_STAT, 0xC;      // ... wait for a mailbox word ...
+    cmp g0, 0;
+    mv a1, g0;
+    jmp.eq mn_wait;
+    mv g7, 0;
+    mv g1, a1;
+    jsr mn_mbox2;                   // ... and answer 0x70000000 with 0xF0700000
+    mv g2, g7;
+    nop;
+#endif
+#if WSP_1SHOT
+// One-shot lifecycle (item A1): the loader (the module's M4) has written the whole DMEM image (state, tables, start
+// parameters, magic), reset the DMA engine and cleared its status while the core was parked; a stop is a park
+// (mm_reset). RUN clear = the image as the vendor path loaded it (cold boot, no start parameters): hold, mailbox only,
+// until the loader's park. Start order: TX (the DAC FIFO's reset play) before the RX stream's arm.
+    mv g1, 0x03000001;              // host_clear(), both mailboxes enabled
+    mvip R_CONTROL, g1, g1;
+    ld g0, P(P_CTRL);               // start parameters: RUN, TX, IQSWAP, TXSWAP, NODEC
+    mv g4, 0x4;                     // FECU_CONFIG clr_pend
+    mv g5, 0x400;                   // FECU_STATUS start_err
+    mvip 0xC0, g4, g4;
+    mvip 0xD9, g5, g5;
+    btst g0, CTRL_RUN_B;            // RUN clear (the image as loaded, before the loader has written its start parameters):
+    nop;                            // hold -- mailbox only -- until the park that precedes the real start
+    jmp.eq mn_hold;
+    btst g0, CTRL_TX_B;
+    nop;
+    jsr.ne tx_on;
+    nop;
+    nop;
+#if WSTA_LDIMG && !WSTA_M4ON
+    ld g0, P(P_CTRL);               // (A1 without N: the station is on if RX is a start parameter)
+    nop;
+    nop;
+    nop;
+    sl g0, g0, 26;
+    sr g0, g0, 31;
+    st P(P_RX_ON), g0;
+#endif
+    jsr rx_arm;
+    nop;
+    nop;
+#else
+    mv g0, -1;                      // dmac_reset()
+    mvip R_DMA_ABORT, g0;
+    mvip W_DMA_COMP, g0;
+    mvip R_DMA_GO, g0;
+    mvip W_DMA_XFRERR, g0;
+    mvip R_DMA_CFGERR, g0;
+    mv g1, 0x03000001;              // host_clear(), both mailboxes enabled
+    mvip R_CONTROL, g1, g1;
+    mv g7, 0;
+    mvip R_AXIQ_CR3, g7, 1;         // TX FIFO off
+    // nothing above the pump has run: the image answers the host even if the upper part of program
+    // memory did not load (the canary is taken at the stream start)
+    st P(P_MAGIC), 0x57535441;      // "WSTA", last
+#endif
+#if WSTA_M4MBOX
+mn_loop:
+    mvip g0, R_MBOX_STAT, 0xC;
+    cmp g0, 0;
+    nop;
+    jmp.ne mm_reset;
+    nop;
+    nop;
+    jsr POLL;
+    nop;
+    nop;
+    jmp mn_loop;
+    nop;
+    nop;
+ret:
+    rts;
+    nop;
+    nop;
+// mb_take: g0 = MBOX_STAT & 0xC (!= 0): the word of that mailbox (mailbox 1 first) read and its event cleared.
+// Returns g2 = the mailbox's OUT MSB register. Clobbers g0, g1, g4, g6.
+#if WMAC_M4KICK
+mn_kick:
+    jmp mn_loop;
+    st W(W_CFG_CNT), g6;
+    nop;
+#endif
+mb_take:
+    sr g0, g0, 3;                   // b
+    mv g4, 0x100000;                // event-clear bit 20 + b
+    sl g2, g0, 1;
+    sl g4, g4, g0;
+    mv g6, g2;
+    add g6, R_IN0_MSB;
+    mvip g1, [g6];
+    add g6, 1;
+    mvip g0, [g6];
+    rts;
+    mvip R_CONTROL, g4, g4;
+    add g2, R_OUT0_MSB;
+mn_hold:
+    mvip g0, R_MBOX_STAT, 0xC;
+    cmp g0, 0;
+    nop;
+    jmp.eq mn_hold;
+    nop;
+    nop;
+mm_reset:                           // any word: park the core so the loader can write DMEM (and PRAM) and start it again
+#if WSTA_M4STOP
+// (the loader aborts every DMA channel and clears the status once the park is acknowledged: only the two AXIQ FIFOs,
+//  which are the VSPA's own outputs, are switched off here; the state words are rewritten before the next start)
+#if WMAC_M4KICK
+// (r2k_merge draft, linked only) park-only mailbox + the M4's kick: opcode 0x4B = refresh at the next segment, no park
+    jsr mb_take;                    // (keeps g3, g5, g7) -> g1 = the word's MSB half
+    ld g5, _wsp_fsh;
+    mv g6, 15;
+    sr g1, g1, 24;
+    cmp g1, 0x4B;
+    mv g3, 0;
+    jmp.eq mn_kick;
+    mv g4, 1;
+    mv g0, _start;
+    st P(P_MAGIC), 0x444F4E45;      // "DONE"
+#else
+    jsr mb_take;                    // (keeps g3, g5, g7)
+    ld g5, _wsp_fsh;
+    st P(P_MAGIC), 0x444F4E45;      // "DONE"
+    mv g3, 0;
+    mv g4, 1;
+    mv g0, _start;
+#endif
+    sl g4, g4, g5;
+    mvip R_AXIQ_CR0, g3, g4;        // RX FIFO off
+    mvip R_AXIQ_CR3, g3, 1;         // TX FIFO off
+#else
+    jsr _wifi_rx_stop;              // (keeps g0, g5..g7; leaves g3 = 0)
+    st P(P_MAGIC), 0x444F4E45;      // "DONE"
+    nop;
+    jsr mb_take;                    // (g0 = the status bits still; keeps g3)
+    nop;
+    nop;
+    mv g0, _start;
+    mv g4, DAC_MASK;
+    mvip R_AXIQ_CR3, g3, 1;         // TX FIFO off
+    mvip R_DMA_ABORT, g4, g4;
+#endif
+    mvip R_ENTRY, g0;
+    mv g1, 1;
+    mvip R_CONTROL, g1, 1;          // host_clear()
+    mvip [g2], g3;                  // answer (0, 1)
+    add g2, 1;
+#ifdef ___internal_done
+    jmp ___internal_done;           // (the ISS harness, scenario M: its bench_done -- the loader model)
+    mvip [g2], g1;
+    nop;
+#else
+    mvip [g2], g1;
+    nop;                            // the vendor's ___internal_done (librt done.eln) inline
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    done;
+    fnop;
+    fnop;
+#endif
+#else
+#if WSP_1SHOT
+    jmp mn_loop;
+    mv g7, 0;
+    nop;
+mn_hold:
+    mvip g0, R_MBOX_STAT, 0xC;
+    cmp g0, 0;
+    mv a1, g0;
+    jsr.ne mn_mbox2;
+    mv g1, a1;
+    mv g2, g7;
+    jmp mn_hold;
+    mv g7, 0;
+    nop;
+#endif
+mn_loop:                            // (g7 = 0)
+    mvip g0, R_MBOX_STAT, 0xC;
+    cmp g0, 0;
+    mv a1, g0;
+    jsr.ne mn_mbox2;
+    mv g1, a1;
+    mv g2, g7;
+    jsr POLL;
+    nop;
+    nop;
+    jmp mn_loop;
+    mv g7, 0;
+    nop;
+// mailbox b = g7 (0, 1) if its valid bit is set in a1: ping -> (tag, 1); the boot word 0x70 -> (0xF0700000, 0);
+// DONE_SWRESET -> park; else (0, 0). The read (MSB, LSB) and the event clear are inline (vendor idiom: one cycle
+// between the read and the clear -- here the tag load). Clobbers g0..g6. Entered at mn_mbox2 with g1 = a1, g2 = g7
+// (the call's delay slots).
+mn_mbox2:
+    add g2, 2;
+    sr g1, g1, g2;
+    btst g1, 0;
+    sl g2, g7, 1;                   // 2 b
+    jmp.eq mm_next;
+    mv g0, g7;
+    add g0, 20;                     // its event-clear bit
+    mv g5, g2;
+    mv g4, 1;
+    add g5, R_IN0_MSB;
+    sl g4, g4, g0;
+    mvip g1, [g5];
+    add g5, 1;
+    mvip g0, [g5];
+    ld g3, P(P_TAG);
+    mvip R_CONTROL, g4, g4;
+    sr g1, g1, 24;                  // opcode
+#if WMAC_M4KICK
+// (M4KICK draft, linked only) opcode 0x4B from the M4: a new TX command / config is in TCMU: refresh at the next segment
+    ld g5, W(W_CFG_CNT);
+    cmp g1, 0x4B;
+    mv g6, 15;
+    nop;
+    mv.eq g5, g6;
+    st W(W_CFG_CNT), g5;
+#endif
+    mv g5, 0;
+    mv g6, 0;
+    cmp g1, 0x0A;
+    mv g4, 1;
+    mv.eq g5, g3;                   // ping
+    mv.eq g6, g4;
+    cmp g1, 0x70;
+    cmp g1, 0x10;
+    mv.eq g5, 0xF0700000;           // boot handshake (the flags of cmp g1, 0x70)
+    jmp.eq mm_reset;                // (the flags of cmp g1, 0x10)
+    mv g0, _start;                  // (mm_reset's)
+    add g2, R_OUT0_MSB;             // (mm_reset sets its own g2)
+    mvip [g2], g5;
+    add g2, 1;
+    mvip [g2], g6;
+mm_next:
+    add g7, 1;
+    cmp g7, 2;
+    mv g1, a1;
+    jmp.lo mn_mbox2;
+    mv g2, g7;
+    nop;
+ret:
+    rts;
+    nop;
+    nop;
+mm_reset:                           // DONE_SWRESET: park the core so the host can DMA a new image in
+    jsr _wifi_rx_stop;
+    st P(P_MAGIC), 0x444F4E45;      // "DONE": this image has parked itself (the host acts on it after the answer below)
+    mvip R_ENTRY, g0;               // (g0 = _start: the jump's delay slot)
+#if WSP_1SHOT
+    mv g4, DAC_MASK;
+    mvip R_AXIQ_CR3, g3, 1;         // TX FIFO off (g3 = 0 from wifi_rx_stop)
+    mvip R_DMA_ABORT, g4, g4;
+#endif
+    mv g1, 1;
+    mvip R_CONTROL, g1, 1;          // host_clear()
+    sl g2, g7, 1;
+    add g2, R_OUT0_MSB;
+    mvip [g2], g3;                  // answer (0, 1) (g3 = 0: wifi_rx_stop leaves it so)
+    add g2, 1;
+#ifdef ___internal_done
+    jmp ___internal_done;           // (the ISS harness, scenario M: its bench_done)
+    mvip [g2], g1;
+    nop;
+#else
+    mvip [g2], g1;
+    nop;                            // the vendor's ___internal_done (librt done.eln) inline: the jump's slot nop, its
+    nop;                            // five nops, done, two fnops (the same cycles from the mailbox write to done; no
+    nop;                            // jump, and the library object is not linked)
+    nop;
+    nop;
+    nop;
+    done;
+    fnop;
+    fnop;
+#endif
+#endif
+    .size _main, . - _main
+
+// ---------------------------------------------------------------------------------------------
+// void wifi_sta_img_poll(void)
+    .global _wifi_sta_img_poll
+    .type _wifi_sta_img_poll, @function
+_wifi_sta_img_poll:
+#ifdef WSP_PROF
+    jsr prof_top;
+    nop;
+    nop;
+#endif
+#if WSP_1SHOT
+    ld g0, P(P_LOOPS);              // the heartbeat only: RUN / RX / TX are start parameters, a stop is a park
+    ld g5, _wsp_fsh;
+    ld g6, _wsp_cmask;
+    mv g7, 8;
+    add g0, 1;
+    sr g5, g5, 1;
+    st P(P_LOOPS), g0;
+#else
+    ld g1, P(P_CTRL);
+    ld g2, P(P_STATE);
+    ld g3, P(P_TX_FIFO_ON);
+    ld g0, P(P_LOOPS);
+    mv g5, 0;
+    sl g4, g1, 31;
+    sr g4, g4, 31;                  // RUN
+    cmp g2, 0;
+    mv g6, 1;
+    mv.ne g5, g6;                   // stream not idle
+    sl g6, g1, 22;
+    sr g6, g6, 31;                  // TX
+    xor g4, g4, g5;
+    xor g6, g6, g3;
+    or g4, g4, g6;                  // != 0: RUN or TX changed
+    cmp g4, 0;
+    add g0, 1;
+    jsr.ne ctl_change;
+    st P(P_LOOPS), g0;
+    ld g0, P(P_CTRL);               // (ctl_change's first load)
+    ld g1, P(P_CTRL);
+    ld g0, P(P_STATE);
+    ld g2, P(P_RX_ON);
+    ld g4, P(P_DDR_BASE);
+    sl g3, g1, 26;
+    sr g3, g3, 31;                  // RX
+    mv g6, 0;
+    cmp g4, 0;
+    cmp g0, WR_RUNNING;
+    mv.eq g3, g6;                   // (no station without the host window: its config is read first)
+    cmp g3, g2;
+    jmp.ne ret;                     // (the flags of cmp g0: the op two before it is the mv.eq) lint:ok
+    mv.lo g2, g6;                   // RX cleared: station off
+    nop;
+    jsr.hi rx_restart;              // RX set: station on (it sets RX_ON = 1 at its end)
+    st P(P_RX_ON), g2;
+    ld g0, P(P_SEED);               // (rx_restart's first load)
+    ld g5, _wsp_fsh;
+    ld g6, _wsp_cmask;
+    mv g7, 8;
+    nop;
+    sr g5, g5, 1;
+#endif
+    sl g7, g7, g5;                  // ERROVER of the RX FIFO
+    mvip g0, R_AXIQ_SR0, g7;
+    mvip g1, R_DMA_COMP, g6;
+    cmp g0, 0;
+    cmp g1, 0;
+    jmp.ne pl_ovr;
+    ld g0, P(P_OVR);                // (pl_ovr's first ops; dead on the other paths)
+    mv g1, 1;
+#if WSP_REAP
+    jsr.ne reap1;                   // (g6 = the channel's bit) a read landed: count it, tie the clock
+    mv a0, 1;
+    nop;
+#else
+    jmp.eq pl_chk;                  // no read landed since the last look
+    ld g0, _wsp_land;               // (pl_chk's)
+    ld g1, P(P_SEGS);               // (pl_chk's)
+// reads landed (g6 = the channel's completion bit, found set). The DMAC latches ONE completion bit per channel:
+// a read that lands while the bit is still set is merged into it and its completion
+// is lost -- any pass of more than about one segment between two looks at the bit does it (silicon, channel 6: 4 % of
+// the segment passes take longer than a segment, on the ISS as well; before this, each loss left the pump one segment
+// behind and one read short for the rest of the stream, and the third one ended in an overrun; docs/W8_OVERRUNS.md).
+// So the landed reads are not counted from the bit: they are the posted reads minus those still in flight, two while
+// the channel takes no command (DMA_FIFO_STAT bit clear: one transfer running, one queued), else one -- or none, then
+// this count is one short and the next completion makes it up (the poll processes while land > segs). The clock is
+// tied to the latest landing as before (a count one short gives a later offset, never a new minimum).
+    jsr NOW80;                      // -> g0 = t (clobbers g0..g3)
+    mvip W_DMA_COMP, g6, g6;
+    nop;                            // (silicon: the FIFO status read in this slot, right after the clear, gave 35-38
+    mvip g5, R_DMA_FIFO, g6;        //  overruns per 120 s on channel 6 instead of 22-26: the freed entry shows late)
+    ld g1, P(P_POSTED);
+    ld g2, P(P_CLK_OFF);
+    ld g3, _wsp_offv;
+    ld g4, W(W_NW);
+    cmp g5, 0;
+    ld g5, P(P_SEGS);
+    add.ne g1, 1;
+    sub g1, 2;                      // landed = posted - in flight
+    st _wsp_land, g1;
+    sl g7, g1, 9;
+    sub g0, g0, g7;                 // read land - 1 ended at ADC sample 512 land, seen at clock t >= that
+    sl g6, g5, 9;
+    add g6, g6, g0;
+    sub g6, DEC_DELAY;
+    sl g4, g4, 2;
+    sub g6, g6, g4;                 // t80_0 if t is the offset: segment segs's first sample is rx index nw
+    ld g4, W(W_T80_0);
+    xor g3, 1;                      // no offset yet for this stream, ...
+    cmp g0, g2;
+    mv g7, 1;
+    mv.mi g3, g7;                   // ... or a new minimum:
+    cmp g3, 0;
+    st _wsp_offv, g7;
+    mv.ne g2, g0;                   // the stream's clock offset
+    mv.ne g4, g6;                   // and the receiver's tie to the clock
+    mv g0, g1;                      // (pl_chk: landed, segs)
+    st P(P_CLK_OFF), g2;
+    mv g1, g5;
+    st W(W_T80_0), g4;
+pl_chk:
+#endif
+#if WSP_PROF == 1
+    jsr prof_land;                  // (leaves g0 = land, g1 = segs)
+    nop;
+    nop;
+#endif
+#ifdef WSP_XP
+    ld g2, P(P_XARM);
+    ld g3, P(P_SEGS);
+    ld g0, P(P_ARMS);
+    nop;
+    cmp g2, 0;
+    nop;
+    jmp.eq pl_seg;
+    cmp g3, g2;
+    ld g1, P(P_XVAR);
+    jmp.lo pl_seg;
+    nop;
+    nop;
+    btst g1, XV_STARVE_B;
+    nop;
+    jmp.eq rx_arm;                  // the arm-wedge test: re-arm the running stream
+    nop;
+    nop;
+    jsr xspin;                      // ... or starve it (no read posted for ~40 us): ERROVER, the overrun restart
+    nop;
+    nop;
+pl_seg:
+#endif
+#if WSP_REAP
+    ld g0, _wsp_land;
+    ld g1, P(P_SEGS);
+#endif
+    ld g6, P(P_LAG_MAX);
+#if WSTA_M4WDOG
+    nop;
+#else
+    ld g2, _wsp_idle;               // (pl_idle's)
+#endif
+    nop;
+    cmp g0, g1;
+    sub g5, g0, g1;                 // backlog: segments landed and not processed
+    cmp g5, g6;                     // (for the mv.hi below: the jump reads the cmp before it)
+    jmp.ls pl_idle;                 // nothing landed that is not processed (the flags of cmp g0: the op two before is the sub) lint:ok
+    add g1, 1;                      // (pl_idle sets g1 first)
+#if WSTA_M4WDOG
+    nop;
+#else
+    st _wsp_idle, 0;                // (the stall watchdog; on the idle path pl_idle overwrites it with g2 + 1)
+#endif
+// a landed segment is processed
+    st P(P_SEGS), g1;
+    mv.hi g6, g5;                   // lag_max: the largest backlog (segments; the pump's true lateness)
+#ifdef WSP_PROF
+#if WSP_PROF > 1
+    jsr prof_seg;                   // (keeps g5, g6)
+    nop;
+    nop;
+#else
+    st P(P_PR_KEY), 1;              // (a segment pass)
+#endif
+#endif
+    jsr post_read;
+    mv g0, RUN_AHEAD;
+    st P(P_LAG_MAX), g6;
+    ld g0, _wsp_sslot;
+    ld g1, P(P_CTRL);
+    mv g3, _wr_ring;
+    nop;
+#if SEG_HW != 1024
+#error "SEG_HW is a shift here"
+#endif
+    sl g2, g0, 10;                  // SEG_HW halfwords per slot
+    add g0, 1;
+    cmp g0, RING_SEGS;
+    btst g1, CTRL_NODEC_B;
+    sub.hs g0, g0, g0;
+    st _wsp_sslot, g0;
+    jmp.ne ret;                     // pump only
+    add g3, g3, g2;
+    mv a0, g3;
+    jsr WSP_DECIM;                  // (seg a0, g2 = wrx_half) -> wr_out; clobbers g0..g4 only (and a0..a8)
+#if WSTA_M4ON
+    nop;
+#else
+    ld g5, P(P_RX_ON);
+#endif
+    ld g2, _wrx_half;
+#ifdef WSP_CAP
+    jsr cap_seg;                    // (diagnostics build) wr_out -> host DDR
+    nop;
+    nop;
+    ld g5, P(P_RX_ON);
+    nop;
+    nop;
+    nop;
+#endif
+#if WSP_M4KICK
+// the M4's kick: W_CFG_CNT |= 15 (the count is < 16): this segment's tick refreshes config + TX command (docs/PH3.md)
+    mvip g5, R_M4KICK, 1;
+    ld g6, W(W_CFG_CNT);
+    mvip W_M4KICK, g5, g5;          // clear what was seen (a kick set after the read stays set)
+    mv g7, 0;
+    sub g7, g7, g5;                 // -1: kicked
+    sr g7, g7, 28;                  // 15 (not `and g7, 15`: the assembler takes andS, bits 31..16 would stay set)
+    or g6, g6, g7;
+    st W(W_CFG_CNT), g6;
+#endif
+#if WSTA_M4ON
+    jsr _wsta_segment_p;            // (its first two loads in the slots)
+    ld g0, W(W_NW);
+    ld g1, W(W_RX_OFF);
+    jmp _wsta_service_p;            // ... and the service (its first two loads in the slots)
+    ld g3, W(W_JQ_T);
+    ld g2, W(W_JQ_BUSY);
+#else
+    cmp g5, 0;
+    nop;
+    jsr.ne _wsta_segment_p;         // (its first two loads in the slots)
+    ld g0, W(W_NW);
+    ld g1, W(W_RX_OFF);
+    ld g0, P(P_RX_ON);
+    nop;
+    jmp pl_tail;                    // ... and the service, if the station is on
+    nop;
+    nop;
+#endif
+#if WSTA_M4WDOG
+pl_idle:
+    jmp wt_post;
+    mv g0, RUN_AHEAD;
+    nop;
+#else
+pl_idle:                            // (g2 = wsp_idle from the jump's delay slot)
+    mv g1, 0;
+    st _wsp_busy, g1;
+    add g2, 1;
+    cmp g2, STALL_PASSES;
+    st _wsp_idle, g2;
+    jmp.hs pl_stall;
+    ld g0, P(P_STALLS);             // (pl_stall's first ops; dead on the other path)
+    mv g1, 1;
+    jmp wt_post;
+    mv g0, RUN_AHEAD;
+    nop;
+#endif
+// pl_stall: no segment completed for STALL_PASSES poll passes although the stream runs. Silicon (2026-11-23): an arm
+// of the ADC stream (start or overrun restart) leaves it wedged in about one of three tries -- two reads posted,
+// none completes, no AXIQ error bit; the cause is not known. The stream is re-armed as after an overrun.
+#if !WSTA_M4WDOG
+pl_stall:                           // (g0 = P_STALLS, g1 = 1 from the jump's delay slots; rx_arm clears wsp_idle)
+    st W(W_RESYNC), g1;
+    add g0, 1;
+    jmp rx_arm;
+    st P(P_STALLS), g0;
+    nop;
+#endif
+// ADC overrun: restart the stream in the image (docs/M3.md). The station keeps its state, its receivers
+// restart at the next segment, and the first completion re-ties the rx index to the clock.
+pl_ovr:                             // (g0 = P_OVR, g1 = 1 from the jump's delay slots)
+    st W(W_RESYNC), g1;
+    nop;
+    add g0, 1;
+    st P(P_OVR), g0;
+// rx_arm: arm the ADC stream (start, and restart after an overrun)
+rx_arm:
+#ifdef WSP_XP
+    ld g1, P(P_XVAR);
+    nop;
+    nop;
+    nop;
+    btst g1, XV_QUIET_B;
+    nop;
+    jsr.ne xquiet;
+    nop;
+    nop;
+#endif
+#if WSTA_M4BOOT && !WSP_REAP && !defined(WSP_XP) && !defined(WSP_SETTLE_A)
+// (one-shot lifecycle: the channel mask, the FIFO field shift, the AXI address and the read / FIFO-reset commands of the
+//  RX input are start parameters the loader computed: _wsp_cmask, _wsp_fsh, _wsp_axi, _wsp_rdctrl, _wsp_rst)
+#if WSTA_NOCANARY
+    ld g3, _wsp_fsh;
+    ld g4, _wsp_cmask;
+#else
+    jsr _wr_canary;                 // (it writes g0 only)
+    ld g3, _wsp_fsh;
+    ld g4, _wsp_cmask;
+    st P(P_CANARY), g0;
+#endif
+    ld g6, _wsp_axi;
+    ld g5, _wsp_rst;
+#if WSP_NOCLR
+    mv g1, 0;
+    mv g7, 1;
+    st _wrx_half, g1;
+#else
+    mv a0, _wr_ring;
+    mv g0, RING_SEGS * 512;
+    mv g1, 0;
+    set.loop g0, 1;
+    mv g7, 1;
+    st [a0]+2, g1;                                          loop_begin; loop_end;
+    mv a0, _wrx_s1;                 // wsp_decim_reset (inline): the decimator's history cleared
+    set.loop 512, 1;
+    st _wrx_half, g1;
+    st [a0]+2, g1;                                          loop_begin; loop_end;
+#endif
+    mvip R_DMA_ABORT, g4, g4;       // dmac_reset(channel)
+    mvip W_DMA_COMP, g4, g4;
+    mvip R_DMA_GO, g4, g4;
+    mvip W_DMA_XFRERR, g4, g4;
+    mvip R_DMA_CFGERR, g4, g4;
+    sl g7, g7, g3;
+    mvip R_AXIQ_CR0, g1, g7;        // FIFO off
+    mv g0, _wr_ring;
+    sl g0, g0, 1;
+    mvip R_DMA_DMEM, g0;
+    mvip R_DMA_AXI, g6;
+    mv g0, SEG_BYTES;
+    mvip R_DMA_CNT, g0;
+    mvip R_DMA_CTRL, g5;            // FIFO reset command: done when it completes with a transfer error
+#else
+#if WSTA_LDIMG
+// (-DWSTA_LDIMG=1, item A4: the channel mask, FIFO field shift, AXI address and the read / FIFO-reset commands of the
+// RX input are the loader's words, computed from the start parameter rx_index: _wsp_cmask, _wsp_fsh, _wsp_axi,
+// _wsp_rdctrl, _wsp_rst; the rest of the arm as below)
+#if WSTA_LDDESC
+    LDI rxs0, X, _wsp_cmask, 0, 0
+    LDI rxs1, X, _wsp_rdctrl, 0, 1
+    LDI rxs2, X, _wsp_fsh, 0, 2
+    LDI rxs3, X, _wsp_axi, 0, 3
+    LDI rxs4, X, _wsp_rst, 0, 4
+#endif
+    jsr WR_CANARY;                  // (the host reads it before it switches the station on; it writes g0 only)
+    ld g4, _wsp_cmask;
+    ld g3, _wsp_fsh;
+    st P(P_CANARY), g0;
+    mv a0, _wr_ring;
+    mv g0, RING_SEGS * 512;
+    mv g1, 0;
+    set.loop g0, 1;
+    ld g6, _wsp_axi;                // (at least one op between set.loop and the loop, ISS rule)
+    ld g5, _wsp_rst;
+    st [a0]+2, g1;                                          loop_begin; loop_end;
+    mv a0, _wrx_s1;                 // wsp_decim_reset (inline): the decimator's history cleared
+    set.loop 512, 1;
+    st _wrx_half, g1;
+    mv g7, 1;                       // (g1 = 0, g3 = FIFO field shift, g4 = mask, g5 = FIFO-reset command, g6 = AXI address)
+    st [a0]+2, g1;                                          loop_begin; loop_end;
+#else
+    jsr _wr_canary;                 // (the host reads it before it switches the station on; it writes g0 only)
+    ld g1, P(P_RX_INDEX);
+#if WSP_REAP
+    ld g7, P(P_ARMS);
+#else
+    nop;
+#endif
+#if WSP_M4RXSEL
+// (M4RXSEL draft, linked only) the input's DMA channel mask, read command, FIFO field shift, AXI address and FIFO-reset
+// command are written by the host / M4 with the input choice (they are the loader's data: wsp_cmask, wsp_rdctrl,
+// wsp_fsh, wsp_axi, wsp_rst), not derived here at every arm
+    st P(P_CANARY), g0;
+    ld g4, _wsp_cmask;
+    ld g3, _wsp_fsh;
+    ld g6, _wsp_axi;
+    mv a0, _wr_ring;
+    mv g0, RING_SEGS * 512;
+    mv g1, 0;
+    set.loop g0, 1;
+    nop;
+    nop;
+    st [a0]+2, g1;                                          loop_begin; loop_end;
+#else
+    st P(P_CANARY), g0;
+#if WSP_HOSTK
+    // (experiment r2k_struct: the stream constants cmask / rdctrl / axi / fsh are host-written words; nothing derived here)
+    ld g4, _wsp_cmask;
+    ld g5, _wsp_rdctrl;
+    ld g6, _wsp_axi;
+    ld g3, _wsp_fsh;
+    mv g7, 15;
+    and g2, g5, g7;                 // channel
+#if WSP_REAP
+    add g7, 1;
+    st P(P_ARMS), g7;
+#endif
+#else
+    mv g2, 0x3142;                  // nibble i = DMA channel of input i: 2, 4, 1, 3
+    mv g3, 0x2031;                  // nibble i = AXIQ FIFO of input i: 1, 3, 0, 2
+    mv g4, 1;
+    sl g1, g1, 30;
+    sr g1, g1, 28;
+    sr g2, g2, g1;
+    sr g3, g3, g1;
+    sl g2, g2, 28;
+    sr g2, g2, 28;                  // channel
+    sl g3, g3, 28;
+    sr g3, g3, 28;                  // FIFO
+#if WSP_REAP
+    add g7, 1;
+    st P(P_ARMS), g7;
+#endif
+    sl g4, g4, g2;
+    mv g5, DMAC_RX;
+    or g5, g5, g2;                  // (the order lets the assembler pair the short ops)
+    sl g7, g3, 12;
+    mv g6, RX_AXI;
+    add g6, g6, g7;
+    sl g3, g3, 3;
+    st _wsp_cmask, g4;
+    st _wsp_rdctrl, g5;
+#endif
+#if WSP_NOCLR
+    mv g1, 0;
+    st _wrx_half, g1;
+    mv g7, 1;
+#if !WSP_HOSTK
+    st _wsp_fsh, g3;
+    st _wsp_axi, g6;
+#endif
+#else
+    mv a0, _wr_ring;
+    mv g0, RING_SEGS * 512;
+    mv g1, 0;
+    set.loop g0, 1;
+    st _wsp_fsh, g3;                // (at least one op between set.loop and the loop, ISS rule)
+    st _wsp_axi, g6;
+    st [a0]+2, g1;                                          loop_begin; loop_end;
+#endif
+    mv a0, _wrx_s1;                 // wsp_decim_reset (inline): the decimator's history cleared
+    set.loop 512, 1;
+    st _wrx_half, g1;
+    mv g7, 1;                       // (g1 = 0, g2 = channel, g3 = FIFO field shift, g4 = mask, g6 = AXI address)
+    st [a0]+2, g1;                                          loop_begin; loop_end;
+#endif
+#endif
+#ifdef WSP_SETTLE_A
+    mv g0, WSP_SETTLE_A;
+ra_sa:
+    sub g0, 1;
+    cmp g0, 0;
+    nop;
+    jmp.ne ra_sa;
+    nop;
+    nop;
+#endif
+#ifdef WSP_XP
+    ld g0, P(P_XVAR);
+    nop;
+    nop;
+    nop;
+    btst g0, XV_GAPDIS_B;
+    nop;
+    jmp.ne ra_gapa;                 // (experiment: the same block with gaps, then ra_cmd)
+    nop;
+    nop;
+#endif
+    mvip R_DMA_ABORT, g4, g4;       // dmac_reset(channel)
+    mvip W_DMA_COMP, g4, g4;
+    mvip R_DMA_GO, g4, g4;
+    mvip W_DMA_XFRERR, g4, g4;
+    mvip R_DMA_CFGERR, g4, g4;
+    sl g7, g7, g3;
+    mvip R_AXIQ_CR0, g1, g7;        // FIFO off
+    mv g0, _wr_ring;
+    sl g0, g0, 1;
+    mvip R_DMA_DMEM, g0;
+    mvip R_DMA_AXI, g6;
+    mv g0, SEG_BYTES;
+    mvip R_DMA_CNT, g0;
+#if WSP_M4RXSEL
+    ld g5, _wsp_rst;
+    nop;
+    nop;
+    nop;
+#elif !WSTA_LDIMG
+    mv g5, DMAC_RX_RESET;
+    or g5, g5, g2;                  // (+ channel)
+#endif
+    mvip R_DMA_CTRL, g5;            // FIFO reset command: done when it completes with a transfer error
+#endif
+ra_cmd:
+    mv g7, SPIN_LIMIT;
+#ifdef WSP_ARMFAIL
+// test build (-DWSP_ARMFAIL=1, its own tag 0x57530093; docs/W8_OVERRUNS.md): every other arm after an overrun
+// (ovr_count > 2 x word 16) gets a one-pass FIFO-reset wait, i.e. the time-out path of bug 4 (docs/W7_BG_SILICON.md),
+// counted in word 16; the next arm waits normally
+    ld g0, P(P_OVR);
+    ld g5, P(P_STALLS);
+    nop;
+    nop;
+    nop;
+    sl g6, g5, 1;
+    cmp g0, g6;
+    cmp g0, g6;
+    mv.hi g7, 1;
+    add.hi g5, 1;
+    st P(P_STALLS), g5;
+#endif
+    mvip g0, Q_DMA_COMP, g4;
+    mvip g5, Q_DMA_XFRERR, g4;
+ra_wait:                            // (the two reads of each pass in the previous pass's delay slots)
+    cmp g0, 0;
+    sub g7, 1;
+    mv.eq g5, g0;
+    cmp g5, 0;
+    cmp g7, 0;
+    jmp.ne ra_ok;
+    ld g0, P(P_CTRL);               // (ra_ok's: harmless on the other paths)
+    mv g6, 1;
+    jmp.ne ra_wait;
+    mvip g0, Q_DMA_COMP, g4;
+    mvip g5, Q_DMA_XFRERR, g4;
+    mv g0, WR_RUNNING; rts;         // FIFO reset timed out: NOT terminal any more. The state stays RUNNING: the next
+    st P(P_STATE), g0;              // poll sees the FIFO's ERROVER still set and arms again as after an overrun (else the
+    mvip W_DMA_COMP, g4, g4;        // stall watchdog does, word 16). Before, WR_ARM_FAILED stopped the station for good
+                                    // (W7 bug 4). Silicon W8 (-DWSP_ARMFAIL): 13 forced time-outs in 120 s, all re-armed
+// ra_ok: the FIFO-reset command has completed. Silicon (2026-11-23, tools/board/sta_xp.py stopstart, 40 host stop ->
+// start cycles per build): with the IQ-swap / enable / CLRERR writes 5 ops after this point the stream came up wedged
+// in 13-19 of 40 starts (FIFO enabled but empty: AXIQ SR0 0x10, two reads posted, none completes); with ~100 cycles
+// of settling here 0 of 40 (also 0 of 60 in the experiment build, which has 9 ops here); a delay before the channel
+// abort instead: 15 of 40. Same family as: "literal AXIQ_CR0 writes without spacing".
+#ifndef WSP_SETTLE_B
+#define WSP_SETTLE_B 16             // x 6 cycles
+#endif
+ra_ok:                              // (g0 = P_CTRL, g6 = 1 from the delay slots)
+#if WSP_SETTLE_B
+    set.loop 6 * WSP_SETTLE_B, 1;   // (one cycle per pass: as many cycles as the old six-cycle software loop)
+    nop;
+    nop;                                                    loop_begin; loop_end;
+#endif
+#ifdef WSP_XP
+    ld g7, P(P_XVAR);
+    nop;
+    nop;
+    nop;
+    btst g7, XV_GAPEN_B;
+    nop;
+    jmp.ne ra_gapb;                 // (experiment: the same block with gaps)
+    nop;
+    nop;
+#endif
+    mvip W_DMA_COMP, g4, g4;
+    mv g5, 8;
+    sl g0, g0, 1;                   // IQSWAP (bit 2) -> the field's bit 3
+    sl g0, g0, g3;
+    sl g5, g5, g3;
+    mvip R_AXIQ_CR0, g0, g5;        // IQ swap: MUST be set (Im << 16 | Re)
+    sl g6, g6, g3;
+    mvip R_AXIQ_CR0, g6, g6;        // FIFO on
+    mv g5, 0x10;
+    sl g5, g5, g3;
+    mvip R_AXIQ_CR0, g5, g5;        // clear errors
+    mvip R_AXIQ_CR0, g1, g5;
+    mvip W_DMA_XFRERR, g4, g4;
+    mv g0, WR_RUNNING;
+    st P(P_SEGS), g1;
+    st P(P_POSTED), g1;
+    st _wsp_offv, g1;               // the stream's clock offset is measured from the next completions
+    st _wsp_busy, g1;
+    st _wsp_idle, g1;
+    st _wsp_pslot, g1;
+    st _wsp_sslot, g1; rts;
+    st _wsp_land, g1;
+    st P(P_STATE), g0;
+#if WSP_REAP
+// reap1: g6 = the RX channel's completion bit, found set: clear it (in the clock call's delay slots: the bit is read
+// and cleared within a few cycles), count the landing (wsp_land), tie the clock as the W6 pump did (the rx index of
+// the next segment pushed, segs, is nw: from the poll segs and nw are both still the old ones, from the DSSS yield
+// both already the new ones), and the merge witness (losses, dmax). Clobbers g0..g7.
+reap1:
+    jsr NOW80;                      // -> g0 = t
+    mvip W_DMA_COMP, g6, g6;
+    mvip R_DMA_GO, g6, g6;
+    ld g1, _wsp_land;
+    ld g2, P(P_CLK_OFF);
+    ld g3, _wsp_offv;
+    ld g4, W(W_NW);
+    ld g5, P(P_SEGS);
+    mv g7, g1;
+    add g7, 1;
+    st _wsp_land, g7;
+    sl g7, g7, 9;
+    sub g0, g0, g7;                 // read `land` landed at ADC sample 512 (land + 1), seen at clock t >= that
+    sl g5, g5, 9;
+    add g5, g5, g0;
+    sub g5, DEC_DELAY;
+    sl g4, g4, 2;
+    sub g5, g5, g4;                 // t80_0 if t is the offset: segment segs's first sample is rx index nw
+    sub g1, g0, g2;                 // d: lateness against the stream's earliest tie
+    ld g4, P(P_DMAX);
+    ld g6, P(P_LOSSES);
+    cmp g3, 0;
+    mv g7, 0;
+    mv.eq g1, g7;                   // (no tie yet: d = 0)
+    cmp g1, 495;
+    mv g7, 1;
+    add.gt g6, g6, g7;              // a second read landed under the same bit
+    cmp g1, g4;
+    st P(P_LOSSES), g6;
+    mv.gt g4, g1;
+    mv g6, a0;                      // 1: from the poll (may tie the clock), 0: from the yield (counts only, so the
+    st P(P_DMAX), g4;               //    tie and with it tx_lead stay those of the W6 pump)
+    ld g4, W(W_T80_0);
+    mv g1, g3;
+    xor g3, 1;                      // no offset yet for this stream, ...
+    cmp g0, g2;
+    nop;
+    mv.mi g3, g7;                   // ... or a new minimum:
+    and g3, g3, g6;
+    cmp g3, 0;
+    or g1, g1, g3;
+    mv.ne g2, g0;                   // the stream's clock offset
+    mv.ne g4, g5;                   // and the receiver's tie to the clock
+    st _wsp_offv, g1;
+    st P(P_CLK_OFF), g2; rts;
+    st W(W_T80_0), g4;
+    nop;
+#endif
+#ifdef WSP_XP
+// xquiesce (experiment, XV_QUIET): the RX FIFO off and the channel aborted, then DMA_XRUN_STAT = 0 awaited (bounded):
+// the abort completes before any new command (DMA_STAT_ABORT note, 09_vspa_ip_registers 14.2.30). Clobbers g1..g5.
+xquiet:
+    ld g2, _wsp_fsh;
+    ld g1, _wsp_cmask;
+    mv g3, 0;
+    mv g4, 1;
+    sl g4, g4, g2;
+    mvip R_AXIQ_CR0, g3, g4;
+    mvip R_DMA_ABORT, g1, g1;
+    mv g5, 100000;
+xq_wait:
+    mvip g3, R_DMA_XRUN, g1;
+    sub g5, 1;
+    cmp g3, 0;
+    cmp g5, 0;
+    jmp.eq xq_out;
+    nop;
+    nop;
+    jmp.ne xq_wait;
+    nop;
+    nop;
+xq_out:
+    rts;
+    nop;
+    nop;
+// xspin (experiment, XV_STARVE): ~25 000 cycles of nothing (no read posted: the AXIQ FIFO overruns). Clobbers g0.
+xspin:
+    mv g0, 4000;
+xs_loop:
+    sub g0, 1;
+    cmp g0, 0;
+    nop;
+    jmp.ne xs_loop;
+    nop;
+    nop;
+    rts;
+    nop;
+    nop;
+// xgapon (experiment): ~300 cycles of nothing; registers untouched but the flags
+xgapon:
+    st _wsp_x0 + 2, g0;
+    mv g0, 48;
+xg_loop:
+    sub g0, 1;
+    cmp g0, 0;
+    nop;
+    jmp.ne xg_loop;
+    nop;
+    nop;
+    ld g0, _wsp_x0 + 2;
+    rts;
+    nop;
+    nop;
+// ra_gapa / ra_gapb (experiment, XV_GAPDIS / XV_GAPEN): rx_arm's two AXIQ blocks with xgapon before every AXIQ_CR0
+// write (and before the FIFO-reset command)
+ra_gapa:
+    mvip R_DMA_ABORT, g4, g4;       // dmac_reset(channel)
+    mvip W_DMA_COMP, g4, g4;
+    mvip R_DMA_GO, g4, g4;
+    mvip W_DMA_XFRERR, g4, g4;
+    mvip R_DMA_CFGERR, g4, g4;
+    sl g7, g7, g3;
+    jsr xgapon;
+    nop;
+    nop;
+    mvip R_AXIQ_CR0, g1, g7;        // FIFO off
+    mv g0, _wr_ring;
+    sl g0, g0, 1;
+    mvip R_DMA_DMEM, g0;
+    mvip R_DMA_AXI, g6;
+    mv g0, SEG_BYTES;
+    mvip R_DMA_CNT, g0;
+    sl g2, g2, 28;
+    sr g2, g2, 28;                  // channel
+    mv g5, DMAC_RX_RESET;
+    or g5, g5, g2;
+    jsr xgapon;
+    nop;
+    nop;
+    mvip R_DMA_CTRL, g5;            // FIFO reset command: done when it completes with a transfer error
+    jmp ra_cmd;
+    nop;
+    nop;
+ra_gapb:
+    ld g0, P(P_CTRL);
+    mvip W_DMA_COMP, g4, g4;
+    mv g5, 8;
+    mv g6, 1;
+    sl g0, g0, 1;                   // IQSWAP (bit 2) -> the field's bit 3
+    sl g0, g0, g3;
+    sl g5, g5, g3;
+    jsr xgapon;
+    nop;
+    nop;
+    mvip R_AXIQ_CR0, g0, g5;        // IQ swap: MUST be set (Im << 16 | Re)
+    sl g6, g6, g3;
+    jsr xgapon;
+    nop;
+    nop;
+    mvip R_AXIQ_CR0, g6, g6;        // FIFO on
+    mv g5, 0x10;
+    sl g5, g5, g3;
+    jsr xgapon;
+    nop;
+    nop;
+    mvip R_AXIQ_CR0, g5, g5;        // clear errors
+    jsr xgapon;
+    nop;
+    nop;
+    mvip R_AXIQ_CR0, g1, g5;
+    mvip W_DMA_XFRERR, g4, g4;
+    mv g0, WR_RUNNING;
+    st P(P_SEGS), g1;
+    st P(P_POSTED), g1;
+    st _wsp_offv, g1;               // the stream's clock offset is measured from the next completions
+    st _wsp_busy, g1;
+    st _wsp_idle, g1;
+    st _wsp_pslot, g1;
+    st _wsp_sslot, g1;
+#if WSP_REAP
+    st _wsp_land, g1;
+#endif
+    rts;
+    st P(P_STATE), g0;
+    nop;
+#endif
+    .size _wifi_sta_img_poll, . - _wifi_sta_img_poll
+
+// ---------------------------------------------------------------------------------------------
+#if WSTA_LDDESC && (WSP_1SHOT || !WSTA_LDIMG)
+// (one-shot lifecycle, item A1: what the toggling start path wrote is part of the loader's image: main's magic,
+// rx_restart's TX lead (and rx_on, item N), ctl_change's idle block and wifi_tx's DC term. Kinds P / F take a start
+// parameter, the control-block word <v> (F: <v> = words | word << 16), include/wsta_ldimg.h. The reference build
+// (-DWSTA_LDDESC=1 alone, run_sta_iss.py --ldref --pump) checks them against that path after RX and TX are on.)
+    LDI os1, K, _wifi_probe, 2 * P_MAGIC, 0x57535441
+    LDI os2, P, _wsta, 2 * W_LEAD, P_TX_LEAD
+    LDI os3, F, _wsta_zero, 0, 256 | (P_TX_DC << 16)
+#ifdef XS_DC
+    LDI os4, P, _wtx_s, XS_DC, P_TX_DC
+#endif
+#if WSTA_M4ON || !WSTA_LDIMG
+    LDI os5, K, _wifi_probe, 2 * P_RX_ON, 1
+#endif
+#endif
+#if WSP_1SHOT
+// tx_on (boot only, g0 = P_CTRL): the DAC FIFO flushed, reset command, enabled. The idle block (_wsta_zero = tx_dc) and
+// kernels/wifi_tx's DC word are part of the DMEM image the loader wrote.
+#if WSTA_M4TXARM
+    .type tx_on, @function
+tx_on:                              // (g0 = P_CTRL) the loader has reset the DAC channel and played the FIFO-reset command
+    mv g3, DAC_MASK;
+    mv g1, 0;
+    mv g5, 0x10;
+    mv g6, 1;
+    sr g0, g0, 7;                   // TXSWAP (bit 10) -> the field's bit 3 (silicon: off = low half I)
+    mvip R_AXIQ_CR3, g0, 8;
+    mvip R_AXIQ_CR3, g6, 1;
+    mvip R_AXIQ_CR3, g5, 0x10;
+    mvip R_AXIQ_CR3, g1, 0x10;
+    rts;
+    mvip W_DMA_XFRERR, g3, g3;
+    st P(P_TX_FIFO_ON), g6;
+#else
+    .type tx_on, @function
+tx_on:
+    mv g3, DAC_MASK;
+    mv g1, 0;
+    mv g5, 0x10;
+    mv g6, 1;
+    mvip R_DMA_ABORT, g3, g3;
+    mvip W_DMA_COMP, g3, g3;
+    mvip R_DMA_GO, g3, g3;
+    mvip R_AXIQ_CR3, g6, 1;         // enable -> disable: the AXIQ TX FIFO flushes (vendor iqmod_tx.c)
+    mvip R_AXIQ_CR3, g1, 1;
+    mv g0, _wsta_zero;
+    sl g0, g0, 1;
+    mvip R_DMA_DMEM, g0;
+    mv g0, DAC_AXI;
+    mvip R_DMA_AXI, g0;
+    mv g0, 1024;
+    mvip R_DMA_CNT, g0;
+    mv g0, DMAC_DAC_RESET;
+    mvip R_DMA_CTRL, g0;
+    mv g7, SPIN_LIMIT;
+    mvip g4, Q_DMA_COMP, g3;
+    sub g7, 1;
+tf_wait:                            // (the read and the count of each pass in the previous pass's delay slots)
+    cmp g4, 0;
+    cmp g7, 0;
+    jmp.ne tf_done;
+    ld g0, P(P_CTRL);
+    nop;
+    jmp.ne tf_wait;
+    mvip g4, Q_DMA_COMP, g3;
+    sub g7, 1;
+tf_done:                            // (g0 = P_CTRL)
+    mvip W_DMA_COMP, g3, g3;
+    nop;
+    sr g0, g0, 7;                   // TXSWAP (bit 10) -> the field's bit 3 (silicon: off = low half I)
+    mvip R_AXIQ_CR3, g0, 8;
+    mvip R_AXIQ_CR3, g6, 1;
+    mvip R_AXIQ_CR3, g5, 0x10;
+    mvip R_AXIQ_CR3, g1, 0x10;
+    rts;
+    mvip W_DMA_XFRERR, g3, g3;
+    st P(P_TX_FIFO_ON), g6;
+#endif
+    .size tx_on, . - tx_on
+
+#else
+// ctl_change: RUN or TX of the ctrl word disagrees with the state (rare)
+    .type ctl_change, @function
+ctl_change:                         // (g0 = P_CTRL, loaded in the caller's delay slot)
+    ld g5, P(P_STATE);
+    mv g7, 0;
+    nop;
+    sl g6, g0, 31;                  // RUN ...
+    btst g0, CTRL_RUN_B;
+    cmp g5, 0;
+    jsr.eq _wifi_rx_stop;           // (idempotent; it keeps g0 and g5..g7)
+    mv.ne g6, g7;                   // ... and idle: arm (the state before the stop: a stop means RUN is clear)
+    nop;
+    cmp g6, 0;
+    nop;
+    jsr.ne rx_arm;
+    nop;
+    nop;
+#ifdef WSP_PROF
+    ld g0, P(P_CTRL);               // (profile build: receive only -- the TX FIFO is never touched, its state word
+    nop;                            //  follows the ctrl bit; room for the profile code)
+    nop;
+    nop;
+    sl g0, g0, 22;
+    sr g0, g0, 31;
+    rts;
+    st P(P_TX_FIFO_ON), g0;
+    nop;
+#else
+    ld g0, P(P_CTRL);
+    ld g1, P(P_TX_FIFO_ON);
+    mv g2, 0;
+    mv g3, DAC_MASK;
+    btst g0, CTRL_TX_B;
+    cmp g1, 0;
+    jmp.eq tx_off;
+    ld g4, P(P_TX_DC);              // (the TX-on path's; harmless on the others)
+    mv a0, _wsta_zero;
+    jmp.ne ret;                     // TX and already on
+    mv g1, 0;
+    mv g5, 0x10;
+// TX FIFO on: the idle block = tx_dc (the FIFO-reset play and every pre-pad: the DAC holds the DC null between
+// frames), flush the FIFO, reset command, enable
+    set.loop 256, 1;
+    mv g6, 1;
+    st [a0]+2, g4;                                          loop_begin; loop_end;
+#ifdef XS_DC
+    st _wtx_s + XS_DC, g4;          // the same word for kernels/wifi_tx's per-sample DC term (every own frame / ACK)
+#endif
+    mvip R_DMA_ABORT, g3, g3;
+    mvip W_DMA_COMP, g3, g3;
+    mvip R_DMA_GO, g3, g3;
+    mvip R_AXIQ_CR3, g6, 1;         // enable -> disable: the AXIQ TX FIFO flushes (vendor iqmod_tx.c)
+    mvip R_AXIQ_CR3, g1, 1;
+    mv g0, _wsta_zero;
+    sl g0, g0, 1;
+    mvip R_DMA_DMEM, g0;
+    mv g0, DAC_AXI;
+    mvip R_DMA_AXI, g0;
+    mv g0, 1024;
+    mvip R_DMA_CNT, g0;
+    mv g0, DMAC_DAC_RESET;
+    mvip R_DMA_CTRL, g0;
+    mv g7, SPIN_LIMIT;
+    mvip g4, Q_DMA_COMP, g3;
+    sub g7, 1;
+tf_wait:                            // (the read and the count of each pass in the previous pass's delay slots)
+    cmp g4, 0;
+    cmp g7, 0;
+    jmp.ne tf_done;
+    ld g0, P(P_CTRL);
+    nop;
+    jmp.ne tf_wait;
+    mvip g4, Q_DMA_COMP, g3;
+    sub g7, 1;
+tf_done:                            // (g0 = P_CTRL)
+    mvip W_DMA_COMP, g3, g3;
+    nop;
+    sr g0, g0, 7;                   // TXSWAP (bit 10) -> the field's bit 3 (silicon: off = low half I)
+    mvip R_AXIQ_CR3, g0, 8;
+    mvip R_AXIQ_CR3, g6, 1;
+    mvip R_AXIQ_CR3, g5, 0x10;
+    mvip R_AXIQ_CR3, g1, 0x10;
+    rts;
+    mvip W_DMA_XFRERR, g3, g3;
+    st P(P_TX_FIFO_ON), g6;
+tx_off:
+    mvip R_AXIQ_CR3, g2, 1;
+    rts;
+    mvip R_DMA_ABORT, g3, g3;
+    st P(P_TX_FIFO_ON), g2;
+#endif
+    .size ctl_change, . - ctl_change
+
+#endif
+// ---------------------------------------------------------------------------------------------
+// void wifi_rx_stop(void): stream off, station off. Clobbers g1..g4 (ctl_change keeps values in g0, g5..g7 across it).
+    .global _wifi_rx_stop
+    .type _wifi_rx_stop, @function
+_wifi_rx_stop:
+    ld g2, _wsp_fsh;
+    ld g1, _wsp_cmask;
+    mv g3, 0;
+    mv g4, 1;
+    sl g4, g4, g2;
+    mvip R_DMA_ABORT, g1, g1;
+    mvip W_DMA_COMP, g1, g1;
+    mvip R_DMA_GO, g1, g1;
+    st P(P_RX_ON), g3;  rts;
+    mvip R_AXIQ_CR0, g3, g4;
+    st P(P_STATE), g3;
+    .size _wifi_rx_stop, . - _wifi_rx_stop
+
+#if !WSP_1SHOT && WSTA_LDIMG
+// rx_restart (-DWSTA_LDIMG=1): station on. Its state is the loader's DMEM image (no wsta_init; a restart is a load):
+// rx sample 0 = the first sample of the next segment to complete, the TX lead, the FECU's clear bits (the two register
+// writes of wifi_rx_init)
+    .type rx_restart, @function
+rx_restart:                         // (g0 = P_SEED from the caller's delay slot: the seed is in the image)
+    ld g1, P(P_SEGS);
+    ld g5, P(P_CLK_OFF);
+    ld g6, P(P_TX_LEAD);
+    mv g3, 0;
+    mv g0, 0x4;                     // FECU_CONFIG clr_pend
+    mv g4, 0x400;                   // FECU_STATUS start_err
+    sl g1, g1, 9;
+    add g5, g5, g1;
+    mvip 0xC0, g0, g0;
+    mvip 0xD9, g4, g4;
+    sub g5, DEC_DELAY;
+    st W(W_LEAD), g6;
+    st P(P_RX_ON), 1;
+    rts;
+    st W(W_T80_0), g5;
+    st P(P_LAG_MAX), g3;
+    .size rx_restart, . - rx_restart
+
+#elif !WSP_1SHOT
+// rx_restart: station on: rx sample 0 = the first sample of the next segment to complete
+    .type rx_restart, @function
+rx_restart:                         // (g0 = P_SEED, loaded in the caller's delay slot)
+    ld g1, P(P_SEGS);
+    ld g5, P(P_CLK_OFF);
+    ld g6, P(P_TX_LEAD);
+    mv g3, 0;
+    st P(P_RX_ON), 1;
+    sl g1, g1, 9;
+    add g5, g5, g1;
+    jmp _wsta_init;                 // (seed g0, t80_0 g5, lead g6: stored after its clear)
+    sub g5, DEC_DELAY;
+    st P(P_LAG_MAX), g3;
+    .size rx_restart, . - rx_restart
+
+#endif
+// ---------------------------------------------------------------------------------------------
+// void wr_topup(void): the front end's yield hook: one more ADC read ahead, then the TX engine
+    .global _wr_topup
+    .type _wr_topup, @function
+_wr_topup:
+#if WSP_REAP
+    jsr _wr_reap;                   // (802.11b: the DSSS yield while TX plays) the bit first
+    nop;
+    nop;
+#endif
+    mv g0, RUN_AHEAD + 1;
+    .size _wr_topup, . - _wr_topup  // (falls through into wt_post)
+// Each piece that is entered by a label from elsewhere is its own function: the linker drops every function
+// nobody references by its symbol, and a jump to a plain label inside a dropped function is resolved to whatever
+// lands there (measured on silicon, 2026-11-23: in the 802.11b build nobody calls _wr_topup -- the front end's yield
+// hook -- and `jsr post_read` went to wsta_now80: no ADC read was ever posted).
+    .type wt_post, @function
+wt_post:                            // read ahead up to g0 segments, then the service if the station is on
+    jsr post_read;
+    nop;
+    nop;
+#if WSTA_M4ON
+    jmp _wsta_service_p;            // (its first two loads in the slots)
+    ld g3, W(W_JQ_T);
+    ld g2, W(W_JQ_BUSY);
+#else
+pl_tail:                            // g0 = rx_on
+    cmp g0, 0;
+    nop;
+    jmp.ne _wsta_service_p;         // (its first two loads in the slots; harmless on the return path)
+    ld g3, W(W_JQ_T);
+    ld g2, W(W_JQ_BUSY);
+    rts;
+    nop;
+    nop;
+#endif
+    .size wt_post, . - wt_post
+#if WSP_REAP
+// void wr_reap(void) (802.11b build): the DSSS receiver's yield before every work unit (kernels/wifi_sta
+// wsta_dsss_yield): a landed read is counted at once (reap1), so that no second one lands under the same bit; then
+// one read more ahead (the segment in work is decimated: its predecessor's slot is free, as for wr_topup).
+// Clobbers g0..g7.
+    .global _wr_reap
+    .type _wr_reap, @function
+_wr_reap:
+    ld g6, _wsp_cmask;
+#ifdef WSP_XP
+    ld g5, P(P_XVAR);
+#else
+    nop;
+#endif
+    nop;
+    nop;
+    nop;
+    mvip g1, R_DMA_COMP, g6;
+#ifdef WSP_XP
+    btst g5, XV_NOREAP_B;
+    nop;
+    jmp.ne ret;
+    nop;
+    nop;
+#endif
+    cmp g1, 0;
+    ld g2, P(P_TOPUPS);
+    jmp.eq wr_post;
+    nop;
+    nop;
+    add g2, 1;
+    jsr reap1;
+    st P(P_TOPUPS), g2;
+    mv a0, 0;
+wr_post:
+    jmp post_read;
+    mv g0, RUN_AHEAD + 1;
+    nop;
+    .size _wr_reap, . - _wr_reap
+#endif
+// post_read: post the next ADC read if fewer than g0 are posted ahead and the channel takes a command.
+// Returns g0 = rx_on. Clobbers g0..g7.
+// void wr_post(uint32_t lim /* g0 */) = post_read, global for the DSSS receiver's yield of the b/g build
+// (kernels/wifi_sta wsta_dsss_yield, once it calls it: g0 = RUN_AHEAD + 1): without a read posted in a long DSSS push
+// (frame start, header: up to 20 us on silicon, docs/W8_OVERRUNS.md) the AXIQ FIFO overruns. No reap is needed there:
+// the poll derives the landed count from the posted one.
+    .global _wr_post
+    .type post_read, @function
+post_read:
+_wr_post:
+    ld g1, P(P_POSTED);
+    ld g2, P(P_SEGS);
+    ld g3, _wsp_cmask;
+    ld g4, _wsp_pslot;
+    ld g5, _wsp_rdctrl;
+    ld g6, _wsp_axi;
+    sub g2, g1, g2;                 // posted ahead
+    mvip g7, R_DMA_FIFO, g3;
+    cmp g2, g0;
+    mv g3, 0;
+    mv.hs g7, g3;
+    cmp g7, 0;
+    ld g0, P(P_RX_ON);
+    jmp.eq ret;
+    sl g2, g4, 10;                  // SEG_HW halfwords per slot
+    add g4, 1;
+    mv g7, _wr_ring;
+    cmp g4, RING_SEGS;
+    add g1, 1;
+    mv.hs g4, g3;
+    add g2, g2, g7;
+    sl g2, g2, 1;
+    mvip R_DMA_DMEM, g2;
+    mvip R_DMA_AXI, g6;
+    mv g2, SEG_BYTES;
+    mvip R_DMA_CNT, g2;
+    mvip R_DMA_CTRL, g5;
+    st _wsp_pslot, g4; rts;
+    st P(P_POSTED), g1;
+    nop;
+    .size post_read, . - post_read
+
+#ifdef WSP_PROF
+// prof_top (profile build): the poll's first call. The time since the last poll top is the pass before it; if that
+// pass processed a segment (key != 0) it goes into the length histogram wsp_prof[0..7], and if it took one segment
+// (512 samples) or more, into wsp_prof[8 + (key >> 1)] (src/wifi_sta_img.c). Clobbers g0..g7, a0.
+    .type prof_top, @function
+prof_top:
+    jsr NOW80;                      // -> g0 = t (clobbers g0..g3)
+    nop;
+    nop;
+    ld g1, P(P_PR_TOP);
+    ld g2, P(P_PR_KEY);
+    mv g4, 0;
+    st P(P_PR_TOP), g0;
+    st P(P_PR_KEY), g4;
+    sub g1, g0, g1;                 // the pass that ended here, 80 MSps samples
+    btst g2, 0;
+    mv g4, 7;
+    jmp.eq pt_ret;                  // an idle pass
+    sr g3, g1, 8;
+    mv g5, _wsp_prof;
+    cmp g3, g4;
+    sr g2, g2, 1;                   // the key's state index 0..15
+    mv.hi g3, g4;                   // bin = min(pass / 256, 7)
+    sl g3, g3, 1;
+    add g3, g3, g5;
+    mv a0, g3;
+#if WSP_PROF > 1
+    sl g2, g2, 1;
+    ld g6, [a0 + 0];
+    add g2, g2, g5;
+    mv g7, PROF_LONG - 1;
+    nop;
+    cmp g1, g7;
+    add g6, 1;
+    jmp.ls pt_ret;                  // shorter than PROF_LONG
+    st [a0 + 0], g6;
+    mv a0, g2;
+    nop;
+    ld g6, [a0 + 16];               // wsp_prof[8 + index]: passes of a segment or more by the state at their start
+    nop;
+    nop;
+    nop;
+    add g6, 1;
+    st [a0 + 16], g6;
+#else
+    nop;
+    ld g6, [a0 + 0];
+    nop;
+    nop;
+    nop;
+    add g6, 1;
+    st [a0 + 0], g6;
+#endif
+pt_ret:
+    rts;
+    nop;
+    nop;
+    .size prof_top, . - prof_top
+#if WSP_PROF > 1
+// prof_seg (profile build -DWSP_PROF=2): a segment is about to be processed: the key of this pass (FE state, decoder open,
+// DSSS busy at its start). PROF=2 ran on silicon with the pump of HEAD d7b41f2 (32 600 B); with the merge-proof pump it
+// does not fit below the top of PRAM that runs (docs/W8_OVERRUNS.md), so PROF=1 has the length histogram and merges only.
+// Keeps g5, g6; clobbers g3, g4, g7.
+    .type prof_seg, @function
+prof_seg:
+    ld g3, _wfe_s + 10;             // FE state (kernels/wifi_fe wfe_layout.h WS_STATE, halfword offset)
+    ld g4, W(W_O_OPEN);
+    ld g7, _wds_S + 36;             // DSSS state (kernels/wifi_dsss wds_layout.h S_ST)
+    nop;
+    nop;
+    sl g3, g3, 1;
+    add g3, 1;
+    cmp g4, 0;
+    cmp g7, 0;
+    mv.ne g4, 8;
+    mv.ne g7, 16;
+    add g3, g3, g4;
+    add g3, g3, g7;                 // the key
+    rts;
+    st P(P_PR_KEY), g3;
+    nop;
+    .size prof_seg, . - prof_seg
+#endif
+#if WSP_PROF == 1
+// prof_land (profile build, every poll after the landed count's update): the landed count rose by more than one at a completion:
+// reads that landed under one completion bit (merges), each of them lost before W8. Returns g0 = land, g1 = segs.
+// Clobbers g2, g3.
+    .type prof_land, @function
+prof_land:
+    ld g0, _wsp_land;
+    ld g1, P(P_PR_PD);
+    ld g2, P(P_PR_MRG);
+    nop;
+    nop;
+    sub g3, g0, g1;
+    st P(P_PR_PD), g0;
+    sub g3, 1;
+    cmp g3, 0;
+    nop;
+    add.gt g2, g2, g3;
+    st P(P_PR_MRG), g2;
+    ld g0, _wsp_land;
+    rts;
+    ld g1, P(P_SEGS);
+    nop;
+    .size prof_land, . - prof_land
+#endif
+#endif
+
+#ifdef WSP_CAP
+// cap_seg (-DWSP_CAP=1, the diagnostics build only; the production image has none of it): this segment's decimated
+// samples (wr_out, 128 x 4 B: exactly what the receivers are fed) -> host DDR at cap_ep + 512 cap_count on channel
+// 0xD while cap_count < cap_segs (control-block words 43..48). The host stops it (cap_segs = 0), writes cap_count = 0
+// and cap_ep, then cap_segs = N. The first captured segment's number (segs) and rx index (nw) land in cap_seg0 /
+// cap_nw0; a segment the channel could not take is skipped and counted in cap_late (the window then has a hole).
+// Clobbers g0..g7.
+    .type cap_seg, @function
+cap_seg:
+    ld g0, P(P_CAP_COUNT);
+    ld g1, P(P_CAP_SEGS);
+    ld g2, P(P_CAP_EP);
+    ld g3, P(P_SEGS);
+    ld g4, W(W_NW);
+    ld g5, P(P_CAP_LATE);
+    cmp g0, g1;
+    mvip g6, R_DMA_FIFO, CAP_MASK;  // the channel takes a command
+    jmp.hs ret;                     // capture off or complete
+    cmp g0, 0;
+    nop;
+    sl g7, g0, 9;                   // 512 B per segment
+    jmp.ne cp_post;
+    add g2, g2, g7;
+    add g0, 1;
+    st P(P_CAP_SEG0), g3;           // the first captured segment: its number and the rx index of its first sample
+    st P(P_CAP_NW0), g4;
+cp_post:
+    cmp g6, 0;
+    st P(P_CAP_COUNT), g0;
+    add g5, 1;
+    jmp.eq cp_late;
+    mv g6, CAP_MASK;
+    mv g7, _wr_out;
+    mvip W_DMA_COMP, g6, g6;
+    sl g7, g7, 1;
+    mvip R_DMA_DMEM, g7;
+    mvip R_DMA_AXI, g2;
+    mv g7, 512;
+    mvip R_DMA_CNT, g7;
+    mv g7, DMAC_WR_CAP;
+    mvip R_DMA_CTRL, g7;
+    rts;
+    nop;
+    nop;
+cp_late:
+    rts;
+    st P(P_CAP_LATE), g5;
+    nop;
+    .size cap_seg, . - cap_seg
+#endif
+
+// ---------------------------------------------------------------------------------------------
+// uint32_t wsta_now80(void): the cycle counter / 8, free running. Clobbers g0..g3.
+    .global _wsta_now80
+    .type _wsta_now80, @function
+_wsta_now80:
+    mvip g1, R_CYC_CTRL;            // the MSB first: it latches the LSB (silicon: an LSB read alone returns the value
+    mvip g0, R_CYC_LSB;             // latched at the last MSB read -- measured 2026-08-29 and again 2026-11-23)
+    ld g1, _wsp_lsb;
+    ld g2, _wsp_rem;
+    ld g3, _wsp_t80;
+    st _wsp_lsb, g0;
+    sub g1, g0, g1;
+    add g1, g1, g2;                 // cycles since the last call + the remainder
+    sr g0, g1, 3;
+    sl g1, g1, 29;
+    sr g1, g1, 29;
+    add g0, g0, g3;
+    st _wsp_rem, g1; rts;
+    st _wsp_t80, g0;
+    nop;
+    .size _wsta_now80, . - _wsta_now80
+
+// void wsta_dac(const uint32_t *src /* a0 */, uint32_t n80 /* g0 */): one DAC command (SM16 -> two's complement)
+    .global _wsta_dac
+    .type _wsta_dac, @function
+_wsta_dac:
+    ld g1, P(P_TX_FIFO_ON);
+    ld g3, P(P_DAC_FULL);
+    mvip g2, R_DMA_FIFO, DAC_MASK;  // the channel takes a command
+    mv g4, a0;
+    cmp g1, 0;
+    sl g4, g4, 1;
+    mv.eq g2, g1;                   // FIFO off: refused
+    cmp g2, 0;
+    mv g5, DAC_AXI;
+    jmp.eq dac_full;
+    sl g0, g0, 2;
+    mv g6, DMAC_DAC;
+    mvip R_DMA_DMEM, g4;
+    mvip R_DMA_AXI, g5;
+    rts;
+    mvip R_DMA_CNT, g0;
+    mvip R_DMA_CTRL, g6;
+dac_full:
+    add g3, 1; rts;
+    st P(P_DAC_FULL), g3;
+    nop;
+    .size _wsta_dac, . - _wsta_dac
+
+#if WSTA_FIRE
+// (experiment r2k_struct) _wsta_jq_put: g0 = DMEM address, g1 = host byte offset, g2 = bytes | flags: the job is started
+// at once on its channel (writes 0xC, reads 8, reads with a completion action 9), or counted in q_full when the channel
+// takes no command. Clobbers g3..g7.
+    .global _wsta_jq_put
+    .type _wsta_jq_put, @function
+_wsta_jq_put:
+    ld g3, P(P_DDR_BASE);
+    ld g7, W(W_JQ_BUSY);            // (W_RDK)
+    sr g6, g2, 17;
+    and g6, 3;                      // HDR 1, DESC 2
+    mv g4, 0x100;
+    mv g5, DMAC_RD_HOST;
+    cmp g6, 0;
+    or g7, g7, g6;
+    mv.ne g4, 0x200;
+    mv.ne g5, DMAC_RD_HOST + 1;
+    btst g2, 16;
+    st W(W_JQ_BUSY), g7;
+    mv.ne g4, 0x1000;
+    mv.ne g5, DMAC_WR_HOST;
+    mvip g6, R_DMA_FIFO, g4;        // the channel takes a command
+    cmp g3, 0;
+    sl g7, g0, 1;
+    add g3, g3, g1;
+    jmp.eq ret;                     // no host window
+    cmp g6, 0;
+    ld g6, _wsta_sb + 2 * 5;        // (SB_Q_FULL: draft)
+    jmp.eq xf_full;
+    nop;
+    nop;
+    mvip R_DMA_DMEM, g7;
+    mvip R_DMA_AXI, g3;
+    rts;
+    mvip R_DMA_CNT, g2, 0xFFFF;
+    mvip R_DMA_CTRL, g5;
+xf_full:
+    add g6, 1; rts;
+    st _wsta_sb + 2 * 5, g6;
+    nop;
+    .size _wsta_jq_put, . - _wsta_jq_put
+#else
+// uint32_t wsta_xfer(const uint32_t *job /* a0 */, uint32_t busy /* g0 */): one host-DMA step. 0 while the job
+// in flight has not completed (or there is no host window); else the next job {DMEM address, host byte offset,
+// bytes | flags} is started (a0 != 0): host DDR -> DMEM on channel 8, DMEM -> host DDR on channel 0xC; 1.
+    .global _wsta_xfer
+    .type _wsta_xfer, @function
+_wsta_xfer:
+    mvip g1, R_DMA_COMP, HOST_MASK;
+    ld g2, P(P_DDR_BASE);
+    mv g5, a0;
+    mv g6, 1;
+    cmp g0, 0;
+    mv g0, 0;
+    mv.eq g1, g6;                   // nothing in flight: as good as done
+    cmp g1, 0;
+    cmp g5, 0;
+    jmp.eq ret;                     // the job in flight has not completed
+    mv g7, HOST_MASK;
+    cmp g2, 0;
+    jmp.eq xf_one;                  // nothing to start (the flags of cmp g5) lint:ok
+    ld g3, [a0 + 0];
+    ld g4, [a0 + 2];
+    jmp.eq ret;                     // no host window
+    ld g6, [a0 + 4];
+    nop;
+    mvip W_DMA_COMP, g7, g7;        // both completion bits cleared: one job in flight
+    sl g3, g3, 1;
+    add g4, g4, g2;
+    mvip R_DMA_DMEM, g3;
+    mvip R_DMA_AXI, g4;
+    mvip R_DMA_CNT, g6, 0xFFFF;
+    btst g6, WJ_WR_B;
+    mv g3, DMAC_RD_HOST;
+    mv g4, DMAC_WR_HOST;
+    mv.ne g3, g4;
+    mvip R_DMA_CTRL, g3;
+xf_one:
+    mv g0, 1; rts;
+    nop;
+    nop;
+    .size _wsta_xfer, . - _wsta_xfer
+#endif

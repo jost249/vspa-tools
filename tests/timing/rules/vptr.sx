@@ -1,0 +1,28 @@
+// Rule tests for T17-vptr-cancel (docs/RULES.md): `fill.w` / `mv.w [rV]` beside a `set.VRAptr` of
+// another port lose rV's post-increment (🧪 ISS 2026-12-22, tests/machine/vspa/vptr.sx). Not
+// reported when rV's increment is known to be 0, or when a set.VRAptr rV comes before the next
+// write through rV.
+    .section .text
+    .global _t
+_t:
+    set.VRAincr rV, 2;
+    set.VRAptr rV, 0;
+    mv.w [rV], g4; set.VRAptr rSt, 1;      // expect T17-vptr-cancel
+    fill.w [rV], g5; set.VRAptr rS0, 3;    // expect T17-vptr-cancel
+    mv.w [rV], g6; set.VRAptr rV, 8;
+    mv.w [rV], g7; set.VRAincr rSt, 1;
+    wr.straight; set.VRAptr rSt, 2;
+    set.VRAptr rSt, 2;
+    mv.w [rV], g8;
+    set.VRAincr rV, 0;
+    nop;
+    mv.w [rV], g9; set.VRAptr rSt, 3;
+    set.VRAincr rV, 2;
+    nop;
+    mv.w [rV], g10; set.VRAptr rSt, 4;
+    nop;
+    set.VRAptr rV, 0;
+    mv.w [rV], g11;
+    rts;
+    nop;
+    nop;

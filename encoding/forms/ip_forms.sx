@@ -1,0 +1,15 @@
+// Forms that no preprocessed corpus kernel reaches but vspa2-as accepts and code uses: the
+// 3-operand indirect `mvip` spellings of the ISA quick reference (vspa-lib utilities.sx, under a
+// configuration the corpus build does not select) and `swbreak` (software breakpoint).
+// Learned from like the corpus (encoding/corpus.py EXTRA); not run anywhere.
+    .section .text
+    .global _ip_forms
+    .type _ip_forms, @function
+_ip_forms:
+    mvip g3, [g0], g1;
+    mvip [g2], g4, g5;
+    swbreak;
+    rts;
+    nop;
+    nop;
+    .size _ip_forms, . - _ip_forms

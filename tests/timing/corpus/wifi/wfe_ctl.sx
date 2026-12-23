@@ -1,0 +1,2387 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// wfe_ctl -- the front end's control code (wfe_init, wfe_push and the work steps: detection
+// decision, LTF timing, channel estimate, per-symbol pilot / CPE / clip / hooks) in hand assembly
+// (VSPA2 scalar code).  The C reference is src/wifi_fe.c (built when WFE_TAPS, WFE_CYCLES or
+// WFE_CTL_C is defined; include/wfe_layout.h); this file is the production code and is built
+// otherwise.  Bit-exact twin: python/wifi_fe_model.py.  Every AU job is a call of the same
+// kernels with the same arguments as the C code.
+//
+// Code-size rules this file is written to (measured with vbeta_14_00_781): two "short" scalar ops
+// (reg-reg ALU, in-place 16-bit immediates, ld/st absolute or [aX+off], mv aX,gY / gY,aX) share
+// one 8-byte packet; jumps, `mv aX,imm`, `mv gX,symbol`, 32-bit immediates, stm/ldm, set.loop and
+// fnop take a packet each; jump delay slots hold one op each; `op; rts;` on one line is one packet.
+// Latencies: ld / mpy result usable 3 ops later, cmp -> predicated op or conditional jump 1 op later.
+// `and gX, imm16` touches only bits 15..0; register shift counts are taken mod 32; mv gX,imm16 is
+// sign-extended for negative literals, zero-extended otherwise.
+// Calling convention (C): pointers a0.., integers g0.., result g0; g8..g11 and a12..a15 are
+// preserved by every callee (C and the AU kernels, which use g0..g7 and a0..a8 only).
+// Register use inside a push: g8 = nw (fixed for the whole push), a12 = the chunk / a pointer
+// that survives calls, g9..g11 values that survive calls.
+//
+// Scheduling (2026-11-23).  A push no longer runs everything that is ready: every work unit is charged
+// against the receivers' shared per-segment budget (wrt_left, cycles; the composed receiver's glue sets
+// it at every push, kernels/wifi_dsss charges its units against what is left).  A unit runs when the
+// budget still covers its cost or when the ring would lose its samples at the next push (forced);
+// otherwise the push ends and the unit runs in a later one.  No output word depends on the schedule:
+//   detection   positions are decided in quads; the quad's last position (the anchor) is evaluated
+//               first, and if it and the previous anchor are both below the threshold the three
+//               positions before it are not evaluated at all (they cannot complete a run of 4 and
+//               the anchor ends any run and any hold): run = 0, hold = 0, exactly as if they had been;
+//   after a detection the search goes on at once in the state a rejection would leave (hold from
+//               p0 + 112), while the timing job waits for its samples and runs in two slices (48
+//               candidates each).  A rejection finds the search already there (no re-scan burst, no
+//               read of old ring samples); an accepted packet resets the search state at its end, as
+//               before.  A second detection before the verdict is not taken: the search stalls at
+//               that position (run = 3) until the verdict;
+//   the LTF step is split: the two derotations run with the timing verdict (they read the ring), the
+//               FFTs and the channel estimate are a unit of their own.
+// ALPHA (the DC word) and the detection outputs live in WB until the LTF unit has run (WORK holds the derotated
+// timing span between the two timing slices, then the two LTF windows); while symbols run ALPHA is AB (WORK[96]).
+#include "wfe_layout.h"
+#if WRX_PRE
+#include "wifi_dec_fint.h"      // FO_PEND, FO_SYM_LEFT of the decoder's frame (do_sym's _wfe_pre_hook call)
+#endif
+#ifdef STA_TAPS
+#include "sta_atap.h"           // ATB / ATE: the ISS diagnosis taps (firmware/wifi_sta/iss/taps.h)
+#else
+    .macro ATB k
+    .endm
+    .macro ATE k
+    .endm
+#endif
+#ifdef STA_TAPS
+#define _wfe_llr_out _tap_llr_out
+#define _wfe_sig_hook _tap_sig_hook
+#endif
+#if defined(WSTA_LDIMG) || defined(WSTA_LDDESC)   // (the station image's loader build: kernels/wifi_sta/include)
+#include "wsta_ldimg.h"
+#endif
+#if WFE_CTL_ASM
+
+#define S(o)       _wfe_s + (o)
+#define INFO(o)    _wfe_info + (o)
+#define WK(o)      _wfe_WORK + (o)       // WORK, half-word offset o (word 32 = 64 half-words)
+#if WSTA_LDIMG
+#define IGA_WORD   _wfe_ipb + WFE_IG_IGA  // the gathers' IPPUARGBASEADDR: the loader's word (wfe_layout.h)
+#else
+#define IGA_WORD   S(WS_IGA)             // the gathers' IPPUARGBASEADDR: set by wfe_reinit
+#endif
+#define CAT_(a, b) a##b
+#define CAT(a, b)  CAT_(a, b)
+
+// constants of include/wifi_fe.h (checked against it in wifi_fe.c)
+#ifdef WFE_RING                 // -DWFE_RING=n (station image: 512), as in include/wifi_fe.h
+#define A_RING_HW  (2 * WFE_RING)
+#define A_RING     WFE_RING
+#else
+#define A_RING_HW  768      // 2 * WFE_RING
+#define A_RING     384
+#endif
+#define A_WORK_HW  640      // 2 * WFE_WORK
+#define A_CHUNK    128
+// WORK layout (wifi_fe.c), half-word offsets
+#define O_MAG      0
+#define O_YC       192
+#define O_LTD      0
+#define O_LYB      256
+#define O_LYR      128      // the LTF FFT outputs in R order (wfe_brv), Y1 then Y2 (docs/W24_SFO.md)
+#define O_HH       0
+#define O_TD       0
+#define O_LLR      0
+#define O_YB       128
+#define O_ZB       256
+#define O_QB       256
+#define O_OB       384
+#define O_VB       512      // V: two lines (R order), persistent through the packet
+#define O_AB       192      // a (also ALPHA while symbols run): YB's upper line, free after the pilot sum
+#define O_SCL      384      // the LTF unit's scale word (OB: free until R2)
+#define O_DETO     192
+#define CLIP       0x33DF   // WFE_LLR_CLIP
+#define HT_M0      5        // WFE_HT: an HT-mixed frame's first DATA symbol (1, 2 HT-SIG, 3 HT-STF, 4 HT-LTF)
+#if WFE_AUINL                        // W34: the AU kernels of src/wfe_au.sx with one call site inline (docs/W34_PRAM_AMP.md)
+#ifndef VR
+#define VR   (__AU_COUNT__*4)
+#define HVR  (__AU_COUNT__*2)
+#endif
+#endif
+#ifndef WFE_QAMAMP
+#define WFE_QAMAMP 0        // W34: the QAM thresholds follow the DATA / training amplitude ratio (qkap; the M4TX HT images)
+#endif
+#ifndef WFE_SFO
+#define WFE_SFO    1        // the sampling-clock ramp per symbol (include/wifi_fe.h)
+#endif
+#define WFE_SFO_K  671      // its step per symbol: (F >> 16) 671 = F 80/64 fs / f_c in mixer units
+// IPPU gather (include/wfe_layout.h WFE_IG): IP register numbers (vspa-sdk iohw.h), the poll bound (a job takes ~95-110
+// cycles, a spin ~7-11). The bounded wait, its abort and the time-out count (WS_IGTO, pointed at by a5) are the shared
+// _wipw of kernels/wifi_dsss/src/wds_au.sx (also kernels/wifi_tx's).
+#define R_DMEMB    0x13     // VCPU_DMEM_BYTES
+#define R_IPCTL    0x1C0    // IPPUCONTROL
+#define R_IPARG    0x1C3    // IPPUARGBASEADDR
+#define IG_SPINS   64
+#define DETO       _wfe_WB           // detection outputs: 4 words per position, the anchor in slot 3
+#define DETA       _wfe_WB + 24
+#define ALPHA_S    _wfe_WB + 64      // ALPHA while searching / timing (WB word 32)
+// unit costs charged to the budget (ISS cycles, upper bounds incl. the hooks; -D to tune)
+#ifndef WFE_C_SYM
+#define WFE_C_SYM  950               // one OFDM symbol (every modulation; symbols never wait for the budget, they are only
+                                    // charged: until 2026-11-25 +250 per L-SIG / QPSK / QAM symbol, +650 for the last)
+#endif
+#ifndef WFE_C_LTF
+#define WFE_C_LTF  600               // two FFTs, H, W, V
+#endif
+#ifndef WFE_C_TIM
+#define WFE_C_TIM  1400              // one timing slice (48 candidates; + coarse angle and derotation, or
+#endif                               // + quality, fine CFO and the LTF derotations)
+#ifndef WFE_C_ANCH
+#define WFE_C_ANCH 250               // one anchor position
+#endif
+#ifndef WFE_C_QUAD
+#define WFE_C_QUAD 620               // the three positions before an anchor (or all four) + four decisions
+#endif
+
+    .section .text
+
+// f2fix = _wfe_f2fix (src/wfe_scalar.sx): g0 = F32 bits b, g1 = k -> g0; clobbers g2..g4 only (g1 = k is kept).
+#define f2fix _wfe_f2fix
+
+// AU kernels of this module that the control code calls with live scalar registers (src/wfe_au.sx):
+//   wfe_csum keeps g1..g3 (returns its sums in g4, g5), wfe_addsc keeps g1..g7, wfe_ltf_w keeps g5..g7, wfe_absmax_f16 keeps g1..g7,
+//   wfe_gather keeps g3, g4; the vendor dot product keeps g0, g3..g7 and a3.
+
+// ang22: g0, g1 = F32 bits of re, im  ->  g0 = angle_q15(f32_to_fix(re, 22), f32_to_fix(im, 22))
+// = wcordic_angle(. >> 2, . >> 2).  Clobbers g0..g7 (the CORDIC), a4.
+// angk: the same with k = g7 (the 16-QAM kappa in do_sym: its g4 on return, min(K |(x, y)|, 32767), is the magnitude).
+    .type ang22, @function
+ang22:
+    mv  g7, 22;
+angk:
+    jsr f2fix;
+    mv  g5, g1;
+    mv  g1, g7;
+    jsr f2fix;                      // (k is still in g1)
+    sr.s g6, g0, 2;
+    mv  g0, g5;
+    jmp _wcordic_angle;
+    sr.s g1, g0, 2;
+    mv  g0, g6;
+    .size ang22, . - ang22
+
+// mixr: mixerc_asm(a0, &RING[rix(g4)], RING, g0 = phase, g1 = freq, g2 = lines, 768); rix(n) for a sample
+// index n (nw - 384 <= n <= nw): i = nwm - (nw - n), + RING if negative.  Clobbers g3..g6, a1, a2.
+    .type mixr, @function
+mixr:
+    ld  g5, S(WS_NWM);
+    sub g4, g8, g4;                 // nw - n
+    mv  g6, A_RING;
+    mv  g3, A_RING_HW;
+    mv  a2, _wfe_RING;
+    sub g5, g5, g4;                 // i = nwm - (nw - n)
+    cmp g5, 0;
+    mv  g4, a2;
+    add.lt g5, g5, g6;
+    sl  g5, g5, 1;
+    jmp _mixerc_asm;
+    add g5, g5, g4;
+    mv  a1, g5;                     // &RING[i]
+    .size mixr, . - mixr
+
+// dotw: dot_prod_circ_x32chf_csp_asm(a0, a1, DRES, WORK, 640, g1 lines): WORK as the circular buffer
+    .type dotw, @function
+dotw:
+    mv  g0, A_WORK_HW;
+    jmp _dot_prod_circ_x32chf_csp_asm;
+    mv  a2, S(WS_DRES);
+    mv  a3, _wfe_WORK;
+    .size dotw, . - dotw
+
+
+// wdet: the detector's sums on the ring by the vendor dot product, two calls per position (64 samples each):
+//   c = sum conj(y[p+i]) y[p+lag+i] -> out[0..1], e = sum |y[p+lag+i]|^2 -> out[2..3]; then p += 16.
+//   g4 = p (sample index), g3 = positions, g7 = 2 lag (half-words), a12 = out (4 words per position).
+//   Clobbers g0..g6, a0..a3; a12 ends behind the last output. (The dot product keeps g0, g3..g7 and a3.)
+    .type wdet, @function
+wdet:
+    ld  g5, S(WS_NWM);              // &y[p] = &RING[rix(p)] as in mixr
+    sub g4, g8, g4;
+    mv  g6, A_RING;
+    mv  g0, A_RING_HW;
+    mv  a3, _wfe_RING;              // the circular buffer
+    sub g5, g5, g4;
+    cmp g5, 0;
+    mv  g4, a3;
+    add.lt g5, g5, g6;
+    sl  g5, g5, 1;
+    add g6, g4, g0;                 // its end
+    add g4, g5, g4;                 // &y[p]
+    add g5, g4, g7;                 // &y[p + lag]
+wd_lp:
+    cmp g5, g6;
+    mv  a0, g4;
+    sub.hs g5, g5, g0;
+    mv  a1, g5;
+    jsr _dot_prod_circ_x32chf_csp_asm;
+    mv  a2, a12;
+    mv  g1, 2;
+    add a12, 4;
+    mv  a0, g5;
+    mv  a1, g5;
+    jsr _dot_prod_circ_x32chf_csp_asm;
+    mv  a2, a12;
+    mv  g1, 2;
+    add g4, 32;
+    cmp g4, g6;
+    sub.ucc g3, 1;
+    sub.hs g4, g4, g0;              // (the flags of cmp g4, g6)
+    jmp.ne wd_lp;                   // (the flags of the count)
+    add a12, 4;
+    add g5, g4, g7;
+    rts;
+    nop;
+    nop;
+    .size wdet, . - wdet
+
+// sd_dec: the detection decision of the position at a12 (cr, ci, er, ei; a12 advances to the next)
+//   a = FMAG22(cr), b = FMAG22(ci), A = max + min/2, T = FMAG22(er) (1/2 + 1/16); returns with the
+//   flags of cmp A, T: hi = above the threshold -- set in the second delay slot of the rts, so the
+//   caller's first op must not be a predicated one.  FMAG22(b) = (m24 << 5) >> min(133 - e, 31).
+//   Returns g3 = A, g2 = T, g1 = T0 / 2.  Clobbers g0..g3, g5.
+    .type sd_dec, @function
+sd_dec:
+    ld  g0, [a12]+2;                // cr
+    ld  g1, [a12]+2;                // ci
+    ld  g2, [a12]+4;                // er
+    mv  g5, 0x8000;
+    sl  g5, g5, 16;                 // 0x80000000
+    sl  g3, g0, 1;
+    sl  g0, g0, 8;
+    sr  g3, g3, 24;
+    or  g0, g0, g5;
+    rsub g3, 133;
+    sr  g0, g0, 3;
+    cmp g3, 31;
+    sr  g0, g0, g3;
+    sub.hi g0, g0, g0;              // a
+    sl  g3, g1, 1;
+    sl  g1, g1, 8;
+    sr  g3, g3, 24;
+    or  g1, g1, g5;
+    rsub g3, 133;
+    sr  g1, g1, 3;
+    cmp g3, 31;
+    sr  g1, g1, g3;
+    sub.hi g1, g1, g1;              // b
+    sl  g3, g2, 1;
+    sl  g2, g2, 8;
+    sr  g3, g3, 24;
+    or  g2, g2, g5;
+    rsub g3, 133;
+    sr  g2, g2, 3;
+    cmp g3, 31;
+    sr  g2, g2, g3;
+    sub.hi g2, g2, g2;              // T0
+    cmp g0, g1;
+    mv  g3, g0;
+    mv.lo g3, g1;                   // max
+    xor g0, g0, g1;
+    xor g0, g0, g3;                 // min
+    sr  g0, g0, 1;
+    sr  g1, g2, 1;
+    sr  g2, g2, 4;
+    add g3, g3, g0;      rts;       // A
+    add g2, g2, g1;                 // T
+    cmp g3, g2;                     // d = A > T (unsigned: hi)
+    .size sd_dec, . - sd_dec
+
+// ---------------------------------------------------------------------------------------------
+// void wfe_init(void): state block and packet info to 0
+#if WSTA_LDDESC
+// (the station's DMEM image, kernels/wifi_sta/include/wsta_ldimg.h: what wfe_init writes; with -DWSTA_LDIMG=1 the
+// argument words of the IPPU gathers are static -- item A3 -- and wfe_reinit clears the state block only)
+#ifdef WFE_PKTINFO
+    LDI fe1, Z, _wfe_info, 0, WI_WORDS
+#endif
+    LDI fe2, K, _wrt_hold, 0, 0
+    LDI fe3, Z, _wfe_s, 0, WS_WORDS
+#if WFE_IG
+    LDI fe4, A, _wfe_ipb, WFE_IG_ARG, 0
+    LDR fe4, _wfe_WORK, O_OB
+    LDI fe5, I, _wfe_ipb, WFE_IG_ARG + 2, 0
+    LDR fe5, _wfe_ipb, 0
+    LDI fe6, I, _wfe_ipb, WFE_IG_LINE, WFE_IG_HW / 2
+    LDR fe6, _wfe_ipb, 0
+#if WFE_QAM
+    LDI fe7, A, _wfe_ipb, WFE_IG_TU, 0
+    LDR fe7, _wfe_TU, 0
+#endif
+#if WSTA_LDIMG
+    LDI fe8, I, _wfe_ipb, WFE_IG_IGA, WFE_IG_ARG / 2
+#else
+    LDI fe8, I, _wfe_s, WS_IGA, WFE_IG_ARG / 2
+#endif
+    LDR fe8, _wfe_ipb, 0
+#endif
+#endif
+#if WSTA_LDIMG
+// void wfe_reinit(void) (the loader's image: no wfe_init): the state block only; the gathers' argument words are the
+// loader's (wfe_layout.h WFE_IG_IGA), only an HT frame's index line goes back to the legacy one
+    .global _wfe_reinit
+    .type _wfe_reinit, @function
+_wfe_reinit:
+    mv  g0, 0;
+#if WFE_IG && WFE_HT
+    ld  g1, IGA_WORD;               // (an HT frame may have left the gathers on its own index line)
+#endif
+    st  _wrt_hold, g0;
+    set.loop WS_WORDS, 1;
+    mv  a0, _wfe_s;
+    st  [a0]+2, g0;                                         loop_begin; loop_end;
+#if WFE_IG && WFE_HT
+    sub g1, (WFE_IG_ARG - WFE_IG_HW) / 2;   // the hw line (block word 64)
+    rts;
+    st  _wfe_ipb + WFE_IG_LINE, g1;
+    nop;
+#else
+    rts;
+    nop;
+    nop;
+#endif
+    .size _wfe_reinit, . - _wfe_reinit
+#else
+    .global _wfe_init
+    .type _wfe_init, @function
+_wfe_init:
+#ifdef WFE_PKTINFO
+    mv  a0, _wfe_info;
+    set.loop WI_WORDS, 1;
+    mv  g0, 0;
+    st  [a0]+2, g0;                                         loop_begin; loop_end;
+#endif
+// void wfe_reinit(void): the state block only (the composed receiver's resync keeps the packet info's counts)
+    .global _wfe_reinit
+    .type _wfe_reinit, @function
+_wfe_reinit:
+    mv  g0, 0;
+    st  _wrt_hold, g0;
+    set.loop WS_WORDS, 1;
+    mv  a0, _wfe_s;
+    st  [a0]+2, g0;                                         loop_begin; loop_end;
+#if WFE_IG
+    // the IPPU gather's argument block (wfe_layout.h): o = O's word address (VCPU bank), the block's word
+    // address B in the IPPU bank (VCPU_DMEM_BYTES / 2 = the first IPPU half-word: 0x2000 on the board, 0x3EF00 in
+    // the ISS); WS_IGA = B + WFE_IG_ARG / 2 = IPPUARGBASEADDR
+    mvip g1, R_DMEMB, -1;
+    mv  g2, _wfe_ipb;
+    mv  g0, WK(O_OB);
+    sr  g1, g1, 1;
+    sub g2, g2, g1;
+    sr  g0, g0, 1;
+    sr  g2, g2, 1;                  // B
+    st  _wfe_ipb + WFE_IG_ARG, g0;
+    st  _wfe_ipb + WFE_IG_ARG + 2, g2;
+    mv  g0, g2;
+    add g0, WFE_IG_HW / 2;          // the gathers' index line: the hw line (block word 64)
+    st  _wfe_ipb + WFE_IG_LINE, g0;
+#if WFE_QAM
+    mv  g3, _wfe_TU;                // _wfe_igt's output (argument +2): Tu
+    sr  g3, g3, 1;
+    st  _wfe_ipb + WFE_IG_TU, g3;
+#endif
+    rts;
+    add g2, WFE_IG_ARG / 2;
+    st  S(WS_IGA), g2;
+#else
+    rts;
+    nop;
+    nop;
+#endif
+    .size _wfe_reinit, . - _wfe_reinit
+    .size _wfe_init, . - _wfe_init
+#endif
+
+#if defined(WFE_RTINFO)
+// int wfe_state(void)
+    .global _wfe_state
+    .type _wfe_state, @function
+_wfe_state:
+    ld  g0, S(WS_STATE);
+    nop;
+    rts;
+    nop;
+    nop;
+    .size _wfe_state, . - _wfe_state
+#endif
+
+// ---------------------------------------------------------------------------------------------
+// void wfe_push(const uint32_t *x /* a0 */): DC estimate + removal into the ring, then all ready work
+    .global _wfe_push
+    .type _wfe_push, @function
+_wfe_push:
+    add sp, 64;
+    mv  g0, 4;
+    stm [sp-64], a12, g8, g9, g10, g11;
+    mv  a12, a0;
+    mv  g1, 15;                     // (wfe_csum keeps g1..g3)
+#if WFE_AUINL
+    mv  a1, a12;
+    mv  a0, S(WS_DRES);
+// ---- _wfe_csum inline (WFE_AUINL)
+    ld.laddr [a1]+1;                                        clr.VRA;
+                                                            set.prec half_fixed, half, half_fixed, single, single; setA.VRAptr rS1, 0;
+                                                            set.Smode S0hlinecplx, S1cplx1, S2zeros;   setA.VRAincr rS1, 0;
+                        ld.normal R0;                       set.VRAincr rS0, HVR;
+                        rd S1;                              set.loop g0, 5;
+                                                            clr.au;  set.VRAptr rS0, 0;
+                        rd S0;                              loop_begin;
+    ld.laddr [a1]+1;    rd S0;
+                                           cmac;            set.VRAptr rS0, 0;      // (the next line's)
+                                           cmac;
+                        ld.normal R0;                       loop_end;
+    // the 16 lane accumulators -> R1 (single; cmac -> wr exactly 4 packets), then their sum by the lane walk
+    mv  g7, 14;
+    mv  g6, VR;
+                                                            set.VRAptr rV, VR;
+                                           wr.hlinecplx;
+    jsr _wds_walk;                  // (lanes g7 + 2 of the register at g6 -> g4, g5; re to [a1]+2)
+    mv  a1, a0;
+                                                            set.prec single, single, single, single, single;
+    st  [a1]+0, g5;   // (was: rts)
+    fnop;
+    fnop;
+// ---- end _wfe_csum
+#else
+    jsr _wfe_csum;                  // exact chunk sums (F32): also in g4, g5
+    mv  a1, a12;
+    mv  a0, S(WS_DRES);
+#endif
+    mv  g0, g4;
+    mv  g9, g5;
+    jsr f2fix;                      // (f2fix keeps g5..g7)
+    ld  g5, S(WS_DR);
+    ld  g6, S(WS_DI);
+    jsr f2fix;                      // (k = 15 is still in g1)
+    mv  g10, g0;                    // Sr
+    mv  g0, g9;
+    ld  g7, S(WS_DCINIT);           // (g0 = Si)
+    sub g1, g10, g5;
+    sub g2, g0, g6;
+    sr.s g1, g1, 6;
+    sr.s g2, g2, 6;
+    add g5, g5, g1;                 // Dr += (Sr - Dr) >> 6
+    add g6, g6, g2;
+    cmp g7, 0;
+    mv  g7, 1;
+    ld  g11, S(WS_NWM);
+    mv.eq g5, g10;                  // first chunk: D = S
+    mv.eq g6, g0;
+    st  S(WS_DR), g5;
+    st  S(WS_DI), g6;
+    st  S(WS_DCINIT), g7;
+    add g5, 64;
+    add g6, 64;
+    sr.s g5, g5, 7;                 // dcr = (Dr + 64) >> 7
+    sr.s g6, g6, 7;
+    mv  g3, 0x8000;
+    abs g1, g5;
+    abs g2, g6;
+    cmp g5, 0;
+    cmp g6, 0;
+    or.gt g1, g1, g3;               // sm16(-dcr) = |dcr| | (dcr > 0 ? 0x8000 : 0)
+    or.gt g2, g2, g3;
+    sl  g2, g2, 16;
+    ld  g7, S(WS_STATE);
+    or  g1, g1, g2;
+    sl  g4, g11, 1;
+    mv  g5, _wfe_RING;
+    mv  g9, WK(O_AB);
+    mv  g10, ALPHA_S;
+    cmp g7, 3;
+    add g4, g4, g5;
+    ld  g8, S(WS_NW);
+    mv.lo g9, g10;                  // no symbol yet: ALPHA in WB (WORK keeps the timing span / the LTF windows)
+    mv  a2, g9;
+    st  [a2+0], g1;                 // ALPHA
+    mv  a0, g4;
+    mv  g0, 4;
+    jsr _wfe_addsc;                 // RING[nwm..] = x + alpha  (wfe_addsc keeps g1..g7)
+    mv  a1, a12;
+#ifdef WFE_REBASE
+    mvD g2, WFE_REBASE;
+    // keep the uint32 index from wrapping: while searching (g7 = state) with pos >= R and nw >= 2R, both drop R
+    ld  g5, S(WS_POS);
+    ld  g6, INFO(WI_BASE);
+    add g11, A_CHUNK;
+    add g8, A_CHUNK;
+    cmp g11, A_RING;
+    add g3, g2, g2;
+    cmp g5, g2;
+    sub.eq g11, g11, g11;           // (the flags of cmp g11, A_RING) (lint:ok)
+    cmp g8, g3;
+    sub.lo g2, g2, g2;              // pos < R (lint:ok)
+    cmp g7, 0;
+    sub.lo g2, g2, g2;              // nw < 2R (lint:ok)
+    st  S(WS_NWM), g11;
+    sub.ne g2, g2, g2;              // not searching
+    sub g8, g8, g2;
+    sub g5, g5, g2;
+    add g6, g6, g2;
+    st  S(WS_NW), g8;
+    st  S(WS_POS), g5;
+    st  INFO(WI_BASE), g6;
+    sub g0, g0, g0;
+    st  S(WS_YLD), g0;
+#else
+    nop;
+    add g11, A_CHUNK;
+    add g8, A_CHUNK;
+    cmp g11, A_RING;
+    sub g0, g0, g0;
+    st  S(WS_NW), g8;
+    sub.eq g11, g11, g11;
+    st  S(WS_NWM), g11;
+    st  S(WS_YLD), g0;
+#endif
+
+// ---- work loop: one unit per pass (a quad of detection positions, a timing slice, the LTF unit or one
+// symbol), each when its samples are in the ring and the budget lets it run:
+//   g0 = cost (cycles), g1 = the oldest sample index the unit reads, g11 = the unit, g9 = the state (0 for
+//   the search).  The unit must wait when the budget does not cover it and its samples survive the next
+//   chunk (nw - oldest <= RING - CHUNK); otherwise the cost is charged and the unit runs.
+wk:
+    ld  g1, S(WS_P0);
+    ld  g9, S(WS_STATE);
+    ld  g3, S(WS_MSYM);
+    ld  g2, S(WS_T1);
+    ld  g10, S(WS_POS);
+    add g1, 368;                    // timing: p0 + T_LO + NCOARSE
+    cmp g9, 1;
+    cmp g9, 2;
+    jmp.lo wk_srch;                 // state 0 (the flags of cmp g9, 1)
+    jmp.hs wk_s23;                  // states 2, 3 (the flags of cmp g9, 2; never both jumps)
+    sl  g5, g3, 6;                  // (the second delay slot of the first jump)
+    sl  g6, g3, 4;
+    cmp g1, g8;
+    sub g1, 228;                    // p0 + 140: the oldest sample the timing / LTF derotations read
+    jmp.ls wk_bud;                  // the timing job's samples are in
+    mv  g0, WFE_C_TIM;              // (not taken: wk_srch sets g0 and g11 again)
+    mv  g11, do_tim;
+wk_srch:                            // one quad of detection positions: pos .. pos + 48
+    mv  g11, sq;
+    ld  g0, S(WS_STALL);
+    mv  g4, g10;
+#if WFE_QAM64
+// (64-QAM builds: the symbol fast path sy_try, docs/OFDM_RATES_PLAN.md section 10; +32 B, which the other images
+// do not need: their long frames are in time without it)
+wk_srch2:
+    add g4, 128;                    // the anchor's 80 samples: pos + 48 + 80 <= nw
+    mv  g1, g10;
+    cmp g0, 0;
+    mv  g9, 0;
+    cmp.eq g4, g8;                  // stalled until the timing verdict: the flags stay "hi"
+    mv  g0, WFE_C_ANCH;
+    jmp.hi wk_hno;                  // the search cannot run (wk_hno's jump is not taken either: the flags are "hi")
+    ld  g2, _wrt_left;              // (wk_bud's two loads)
+    ld  g6, _wrt_resv;
+// The DSSS receiver's reserve (wrt_resv: its units that cannot wait at this segment) is left alone by the
+// search and by a timing slice or the LTF unit that is not the first heavy unit of its push; the first
+// heavy unit of a push only needs the budget itself. (Symbols: sy_try.)
+wk_bud:
+    ld  g2, _wrt_left;
+    ld  g6, _wrt_resv;
+wk_bud2:
+    ld  g7, S(WS_YLD);
+    sub g1, g8, g1;
+    mv  g4, 2;
+    cmp g9, 0;
+    sub g3, g2, g0;                 // left after the unit
+    mv.eq g7, g4;                   // the search: as a later unit (2: no yield)
+    cmp g7, 0;
+    mv  g5, 1;
+    sub.eq g6, g6, g6;              // the first heavy unit: without the reserve (the flags of cmp g7, 0)
+    sub g6, g3, g6;
+    cmp g6, 0;
+    cmp g1, A_RING - A_CHUNK;
+    mv.ge g2, g3;                   // covered: charged ...
+    mv.hi g2, g3;                   // ... or the ring is about to lose the samples
+    cmp g2, g3;
+    cmp g7, 1;
+    jmp.eq wk_yl;                   // charged: run it (the flags of cmp g2, g3)
+    st  _wrt_left, g2;              // (not charged: the unchanged value)
+    cmp g9, 1;                      // (for wk_hno)
+wk_hno:                             // a unit has to wait (the flags: cmp g9, 1): the search may still fit while a
+    mv  g11, sq;                    // timing job waits
+    jmp.eq wk_srch2;
+    ld  g0, S(WS_STALL);
+    mv  g4, g10;
+wk_ret:                             // (the restore in the return's slot, as wds_push: the station's caller reads none
+    sub sp, 64;          rts;       // of a12, g8..g11 for long after)
+    ldm a12, g8, g9, g10, g11, [sp+0];
+    nop;
+wk_s23:                             // LTF (2) / symbols (3): the oldest sample still needed is symbol m's first
+    add g5, g5, g6;                 // 80 m          (the flags: cmp g9, 2)
+    add g5, g5, g2;
+    add g5, 140;                    // t1 + 128 + 80 m + 16 - 4
+    mv  g0, WFE_C_LTF;
+    mv  g11, do_ltf;
+    jmp.eq wk_bud;                  // LTF unit: its inputs are derotated already
+    mv  g1, g5;
+    ld  g2, _wrt_left;              // (for sy_try; wk_bud loads it again)
+// sy_try: symbol m (g5 = t1 + 128 + 80 m + 16 - 4) runs if its samples are in; also the fast path from sy_next, past
+// the work loop's loads and wk_bud (the same decision and charge). Symbols never wait for the budget: a waiting symbol
+// only moves its work to the frame's end, where the backlog runs in one push and delays the FCS verdict that starts the
+// ACK clock (a 1 536-octet 18 Mbit/s frame: a push of ~10 900 cycles, the ACK +3.4 us late, docs/W12_LLR_GAIN.md open 1).
+// Each is charged WFE_C_SYM (the DSSS receiver, which only computes its search dumps while a frame is demodulated,
+// takes what is left of the push's budget), with the yield before it unless it is the push's first heavy unit.
+sy_try:
+    add g5, 64;
+    ld  g7, S(WS_YLD);
+    cmp g5, g8;                     // symbol m: t1 + 128 + 80 m + 76 <= nw
+    mv  g5, 1;
+    mv  g11, do_sym;
+    jmp.hi wk_ret;                  // not enough samples yet (the flags of cmp g5, g8)
+    sub g2, WFE_C_SYM;
+    cmp g7, 1;
+    st  _wrt_left, g2;
+wk_yl:                              // a unit runs (the flags: cmp g7, 1 = YLD, two ops back), g5 = 1
+#ifdef WFE_YIELD
+    jsr.eq CAT(_, WFE_YIELD);       // the caller's hook between two heavy units (the flags of cmp g7, 1) (lint:ok)
+    st  S(WS_YLD), g5;
+    nop;
+#else
+    st  S(WS_YLD), g5;
+#endif
+wk_j:                               // (named for tools/ras_depth.py: g11 = do_tim, do_ltf, do_sym or sq)
+    jmp g11;
+    ld  g3, S(WS_MSYM);             // (for do_sym)
+    ld  g1, S(WS_F);
+#else
+wk_srch2:
+    add g4, 128;                    // the anchor's 80 samples: pos + 48 + 80 <= nw
+    mv  g1, g10;
+    cmp g0, 0;
+    mv  g9, 0;
+    cmp.eq g4, g8;                  // stalled until the timing verdict: the flags stay "hi"
+    mv  g0, WFE_C_ANCH;
+    jmp.ls wk_bud2;
+    ld  g2, _wrt_left;              // (the first two ops of wk_bud)
+    ld  g6, _wrt_resv;
+    // the search cannot run: falls through wk_hno (its jump is not taken: the flags are "hi") into wk_ret
+wk_hno:                             // a unit has to wait (the flags: cmp g9, 1): the search may still fit while a
+    mv  g11, sq;                    // timing job waits
+    jmp.eq wk_srch2;
+    ld  g0, S(WS_STALL);
+    mv  g4, g10;
+wk_ret:                             // (the restore in the return's slot, as wds_push: the station's caller reads none
+    sub sp, 64;          rts;       // of a12, g8..g11 for long after)
+    ldm a12, g8, g9, g10, g11, [sp+0];
+    nop;
+wk_s23:                             // LTF (2) / symbols (3): the oldest sample still needed is symbol m's first
+    add g5, g5, g6;                 // 80 m          (the flags: cmp g9, 2)
+    add g5, g5, g2;
+    add g5, 140;                    // t1 + 128 + 80 m + 16 - 4
+    mv  g0, WFE_C_LTF;
+    mv  g11, do_ltf;
+    jmp.eq wk_bud;                  // LTF unit: its inputs are derotated already
+    mv  g1, g5;
+    add g5, 64;
+    cmp g5, g8;                     // symbol m: t1 + 128 + 80 m + 76 <= nw
+    mv  g1, g8;
+    jmp.hi wk_ret;                  // not enough samples yet
+    mv  g11, do_sym;
+    mv  g0, WFE_C_SYM;
+    // Symbols never wait for the budget: a waiting symbol only moves its work to the frame's end, where the backlog
+    // runs in one push and delays the FCS verdict that starts the ACK clock (a 1 536-octet 18 Mbit/s frame: a push of
+    // ~10 900 cycles, the ACK +3.4 us late, docs/W12_LLR_GAIN.md open 1). Each is charged WFE_C_SYM (the DSSS receiver,
+    // which only computes its search dumps while a frame is demodulated, takes what is left of the push's budget).
+    sub g1, 2 * A_RING;             // "oldest" that always runs
+// The DSSS receiver's reserve (wrt_resv: its units that cannot wait at this segment) is left alone by the
+// search and by a timing slice or the LTF unit that is not the first heavy unit of its push; the first
+// heavy unit of a push and every symbol only need the budget itself.
+wk_bud:
+    ld  g2, _wrt_left;
+    ld  g6, _wrt_resv;
+wk_bud2:
+    ld  g7, S(WS_YLD);
+    sub g1, g8, g1;
+    mv  g4, 2;
+    cmp g9, 0;
+    sub g3, g2, g0;                 // left after the unit
+    mv.eq g7, g4;                   // the search: as a later unit (2: no yield)
+    cmp g7, 0;
+    cmp g9, 3;
+    sub.eq g6, g6, g6;              // the first heavy unit: without the reserve
+    sub.eq g6, g6, g6;              // symbols: always (a backlog would have to be cleared at the frame's end)
+    sub g6, g3, g6;
+    mv  g5, 1;
+    cmp g6, 0;
+    cmp g1, A_RING - A_CHUNK;
+    mv.ge g2, g3;                   // covered: charged ...
+    mv.hi g2, g3;                   // ... or the ring is about to lose the samples
+    cmp g2, g3;
+    cmp g7, 1;
+    jmp.ne wk_hno;                  // not charged: wait
+    st  _wrt_left, g2;
+    cmp g9, 1;                      // (for wk_hno)
+#ifdef WFE_YIELD
+    jsr.eq CAT(_, WFE_YIELD);       // the caller's hook between two heavy units (the flags of cmp g7, 1) (lint:ok)
+    st  S(WS_YLD), g5;
+    nop;
+#else
+    st  S(WS_YLD), g5;
+#endif
+wk_j:                               // (named for tools/ras_depth.py: g11 = do_tim, do_ltf, do_sym or sq)
+    jmp g11;
+    ld  g3, S(WS_MSYM);             // (for do_sym)
+    ld  g1, S(WS_F);
+#endif
+
+// ---- detection: the sums by wdet (vendor dot products), the decision in sd_dec:
+//   hold: hold = d;  else run = d ? run + 1 : 0;  run == 4: detection, unless the lag-8 veto says narrowband
+sq:
+    ld  g0, S(WS_PA);
+    ld  g11, _wrt_left;
+    mv  g4, g10;
+    mv  g7, 32;
+    cmp g0, 0;
+    mv  g3, 4;
+    jmp.ne sq_all;                  // the previous anchor was above: all four positions at once
+    mv  a12, DETO;
+    nop;
+    add g4, 48;
+    mv  g3, 1;
+    jsr wdet;                       // the anchor
+    mv  a12, DETA;
+    nop;
+    jsr sd_dec;
+    mv  a12, DETA;
+    mv  g4, g10;
+    mv  g3, 3;                      // the three positions before the anchor
+    jmp.hi sq_all;
+    mv  a12, DETO;
+    sub g0, g0, g0;
+    // this anchor and the previous one are below the threshold: the three positions between them
+    // cannot complete a run and the anchor ends any run / hold
+    add g10, 64;
+    st  S(WS_RUN), g0;
+    jmp wk;
+    st  S(WS_HOLD), g0;
+    st  S(WS_POS), g10;
+sq_all:                             // g3 positions from g4 = pos into DETO (a12); g7 = 32, g11 = wrt_left
+    jsr wdet;
+    sub g11, WFE_C_QUAD;            // the rest of the quad is charged without asking: it is needed now
+    st  _wrt_left, g11;
+    ld  g9, S(WS_RUN);
+    ld  g7, S(WS_HOLD);
+    mv  a12, DETO;
+    mv  g11, g10;
+    add g11, 64;                    // the quad's end
+// One decision per position.  hold is 0 or 1 and run is 0 while holding (a detection sets hold = 1, run = 0;
+// a stall run = 3, hold = 0), so "holding: run stays; else run = d ? run + 1 : 0" is
+// run = d ? run - hold + 1 : 0.
+sd_lp:
+    jsr sd_dec;
+    sub g9, g9, g7;                 // run - hold
+    add g10, 16;                    // pos += 16 (undone on a detection)
+    add g9, 1;
+    sub.ls g9, g9, g9;              // !d: run -> 0
+    cmp g9, 4;
+    sub.ls g7, g7, g7;              // !d: hold -> 0  (lint:ok: still the flags of sd_dec)
+    cmp.ne g10, g11;                // no detection: the flags of the quad's end
+    st  S(WS_RUN), g9;
+    jmp.ne sd_lp;
+    st  S(WS_HOLD), g7;
+    or  g0, g9, g7;                 // the anchor was above the threshold iff a run or the hold is on after it
+    cmp g9, 4;
+    cmp g0, 0;
+    jmp.eq sd_det;
+    mv  g1, 1;
+    sub.eq g1, g1, g1;              // (the flags of cmp g0, 0)
+    jmp wk;
+    st  S(WS_PA), g1;
+    st  S(WS_POS), g10;
+sd_det:                             // detection at pos: p0 = pos - 48
+    ld  g2, S(WS_STATE);
+    ld  g0, [a12-8];                // cr
+    ld  g1, [a12-6];                // ci
+    sub g10, 16;
+    mv  g3, 1;
+    mv  g4, g10;
+    cmp g2, 0;
+    mv  g7, 16;
+    jmp.ne sd_stall;
+    mv  a12, DETA;
+    st  S(WS_POS), g10;             // (stall: the search waits here)
+    // narrowband veto: the same sums at lag 8, |c8|~ > e8 (1/2 + 2/16): no short training field
+    // (two vendor dot products over 64 samples on the ring: c8 = sum conj(y[p+i]) y[p+8+i], e8 = sum |y[p+8+i]|^2)
+    jsr wdet;                       // (g4 = pos, g3 = 1, g7 = 16)
+    st  S(WS_AC), g0;               // cr, ci parked for the coarse angle
+    st  S(WS_FC), g1;
+    jsr sd_dec;                     // g3 = |c8|~, g2 = t/2 + t/16, g1 = t/2
+    mv  a12, DETA;
+    mv  g4, g10;
+    add g2, g2, g2;
+    sub g2, g2, g1;                 // t/2 + 2 (t/16)
+    cmp g3, g2;
+    sub g4, 48;                     // p0
+    mv  g3, 1;
+    sub g0, g0, g0;
+    mv  g5, g3;
+    st  S(WS_PDET), g10;
+    mv.hi g5, g0;                   // vetoed: no timing job (state stays 0)
+    // either way the search goes on as after a rejection: hold from p0 + T_RESUME
+    st  S(WS_P0), g4;
+    st  S(WS_STATE), g5;
+    st  S(WS_HOLD), g3;
+    add g4, 112;
+    st  S(WS_RUN), g0;
+    st  S(WS_POS), g4;
+    st  S(WS_PA), g0;
+#ifdef WFE_PKTINFO
+    ld  g1, INFO(WI_NDET);
+    ld  g2, INFO(WI_NREJ);
+    st  S(WS_TSL), g0;
+    xor g5, g5, g3;                 // 1 if vetoed: a rejected detection
+    add g1, 1;
+    add g2, g2, g5;
+    jmp wk;
+    st  INFO(WI_NDET), g1;
+    st  INFO(WI_NREJ), g2;
+#else
+    jmp wk;
+    st  S(WS_TSL), g0;
+    nop;
+#endif
+sd_stall:                           // a second detection before the verdict: wait here (run = 3)
+    mv  g0, 3;
+    st  S(WS_RUN), g0;
+    sub g0, g0, g0;
+    st  S(WS_HOLD), g0;
+    jmp wk_ret;
+    st  S(WS_PA), g3;
+    st  S(WS_STALL), g3;
+
+// ---- state 1: the timing job in two slices (coarse angle + derotation + candidates 0..47; candidates
+// 48..95 + quality + fine CFO + the LTF derotations)
+do_tim:
+    ld  g11, S(WS_TSL);
+    ld  g10, S(WS_P0);
+    ld  g0, S(WS_AC);
+    ld  g1, S(WS_FC);
+    cmp g11, 0;
+    add g10, 144;                   // n_a = p0 + T_LO
+    jmp.ne tm_lp;
+    mv  g11, 48;
+    mv  a12, WK(O_YC + 96);         // &YC[48]
+    jsr ang22;                      // coarse CFO angle a_c
+    mv  a12, WK(O_YC);
+    st  S(WS_TSL), g11;             // (48: not 0 = the second slice is next)
+    sl  g1, g0, 12;                 // Fc = a_c << 12
+    sub g11, g11, g11;
+    st  S(WS_FC), g1;
+    st  S(WS_BB), g11;
+    st  S(WS_BB + 2), g11;
+    mv  g2, 7;
+    mv  a0, a12;
+    mv  g4, g10;
+    jsr mixr;                       // YC = 224 coarse-derotated samples from n_a
+    mv  g0, 0;
+    nop;
+tm_lp:                              // candidates g11 .. g11 + 47, a12 = &YC[g11]
+    mv  g0, 4;
+#if WFE_AUINL
+    mv  a1, a12;
+    mv  a0, _wfe_WB;
+// ---- _wfe_hsum inline (WFE_AUINL)
+    mv g1, 0x3800;
+                                                            clr.VRA;
+                                                            set.VRAptr rV, 7*VR;    setA.VRAptr rSt, 2;
+    fill.w [rV], g1;
+    mv a4, a1;                                              setA.VRAincr rS0, VR;   // y then y[+64]: rd advances rS0
+                                                            set.prec half_fixed, half, half_fixed, single, half_fixed;
+    add a4, 64*2;                                           set.Smode S0hlinecplx, S1hlinecplx, S2zeros;
+                                                            set.VRAincr rS1, 0;     setA.VRAincr rV, HVR;
+    set.loop g0, iwfe_hsum_HS_B, iwfe_hsum_HS_E;        // (hardware loop: the line count from g0)
+                                                            set.VRAptr rS1, 7*VR;
+    // R0 = y line, R1 = y[+64] line (unaligned: ld.<mode> exactly 3 packets after its load)
+iwfe_hsum_HS_B:
+    ld.laddr [a1]+1;                                        loop_begin;
+    ld [a1]+0;
+    ld.laddr [a4]+1;
+                        ld.h2l R0;
+    ld [a4]+0;          ld.l2h R0;
+                        ld.h2l R1;
+                                                            set.VRAptr rS0, 0;
+                        ld.l2h R1;                          set.VRAptr rV, 2*VR;
+    // first half line (rS0: 0, then VR by the increment), cmad + cmac (no accumulator clear: cmad adds S2 = 0); the
+    // second half line's reads during the first's cmac -> wr wait (rS0: HVR, then VR + HVR)
+                        rd S0; rd S1; rd S2;
+                        rd S0; rd S1;
+                                           cmad;            set.VRAptr rS0, HVR;
+                                           cmac;
+                        rd S0; rd S1;
+                        rd S0; rd S1;
+                                           cmad;
+                                           cmac; wr.hlinecplx;
+    fnop;
+    fnop;
+    fnop;
+                                           wr.hlinecplx;
+    fnop;
+    fnop;
+iwfe_hsum_HS_E:
+    st.laddr [a0]+1;                                        loop_end;
+                                                            set.VRAincr rS0, 0;     // (as before, for the next kernel)
+    fnop;
+// ---- end _wfe_hsum
+#else
+    jsr _wfe_hsum;                  // SH = (y + y[+64]) / 2
+    mv  a1, a12;
+    mv  a0, _wfe_WB;
+#endif
+    mv  a0, WK(O_MAG);
+    mv  g0, 3;
+#if WFE_AUINL
+    mv  a1, _wfe_WB;
+    mv  a2, _WFE_LREF64;
+// ---- _wfe_xcorr inline (WFE_AUINL)
+    ld.laddr [a2]+1;                                        clr.VRA;
+    ld.laddr [a2]+0;                                        set.rot R0R1r2;
+                                                            set.VRAincr rS1, 0;
+    ld.normal R4;                                           set.VRAincr rV, VR;
+    ld.normal R5;                                           set.loop g0, iwfe_xcorr_xc_b, iwfe_xcorr_xc_e;    // groups (hardware loop around the two tap loops)
+                                                            set.VRAptr rSt, 3;
+iwfe_xcorr_xc_b:
+    mv a4, a1;                                              set.VRAptr rS0, 4*VR; loop_begin;
+    ld.laddr [a4]+1;                                        set.VRAptr rS1, 0;
+    ld.laddr [a4]+1;                                        set.prec half_fixed, half_fixed, half_fixed, single, single;
+    add a1, 16*2;                                           set.Smode S0conj, S0word, S1hlinecplx, S2zeros;
+                        ld.h2l R0;                          set.VRAincr rS0, 2;
+    ld [a4]-32;         ld.l2h_h2l R0;                      clr.au;
+    set.loop 46, 1;
+    fnop;
+                        ld.l2h R1;
+    // block 0: taps 0..47 (rd, rd, then 46 x {rd, cmac}, then 2 x cmac: rd -> cmac = 2 packets)
+                        rd S0; rd S1; ror;
+                        rd S0; rd S1; ror;
+                        rd S0; rd S1; ror; cmac;            loop_begin; loop_end;
+                                           cmac;
+    ld.laddr [a4]+1;                       cmac;
+    ld.laddr [a4]+1;
+    fnop;
+                        ld.h2l R0;
+    ld [a4]+0;          ld.l2h_h2l R0;
+    set.loop 14, 1;
+    fnop;
+                        ld.l2h R1;
+    // block 1: taps 48..63
+                        rd S0; rd S1; ror;
+                        rd S0; rd S1; ror;
+                        rd S0; rd S1; ror; cmac;            loop_begin; loop_end;
+                                           cmac;
+                                           cmac;            set.VRAptr rV, 2*VR;
+    // the cmac -> wr wait holds the read set-up of the |xc|^2 step (read side only: no rd is pending, the
+    // in-flight cmacs keep their operands; S0conj as before)
+                                                            set.Smode S0conj, S0hlinecplx, S1hlinecplx, S2zeros;
+                                                            set.VRAincr rS0, 0;
+                                                            set.VRAptr rS0, 2*VR;
+                                                            set.VRAptr rS1, 2*VR;
+                                           wr.hlinecplx;
+                                                            set.prec single, single, single, single, single;
+    fnop;
+                        rd S0; rd S1; rd S2;                set.VRAptr rV, 3*VR;
+    fnop;
+                                           cmad;
+    fnop;
+    fnop;
+    fnop;
+                                           wr.hlinecplx;
+    fnop;
+    fnop;
+iwfe_xcorr_xc_e:
+    st.laddr [a0]+1;                                        loop_end;
+    fnop;
+    fnop;
+// ---- end _wfe_xcorr
+#else
+    jsr _wfe_xcorr;
+    mv  a1, _wfe_WB;
+    mv  a2, _WFE_LREF64;
+#endif
+    mv  a0, WK(O_MAG);
+#if WFE_AUINL
+    mv  a1, S(WS_BB);
+    mv  g0, g11;
+// ---- _wfe_argmax48 inline (WFE_AUINL)
+    ld g4, [a0]+4;
+    ld g1, [a1]+2;
+    ld g2, [a1]-2;
+    mv g5, g0;
+    set.loop 24, 10;
+    sub g5, 1;                      // (the op between set.loop and loop_begin)
+    add g5, 1;                                              loop_begin;
+    cmp g1, g4;
+    ld g6, [a0]+4;
+    mv.cs g1, g4;
+    mv.cs g2, g5;
+    add g5, 1;
+    cmp g1, g6;
+    ld g4, [a0]+4;
+    mv.cs g1, g6;
+    mv.cs g2, g5;                                           loop_end;
+    st [a1]+2, g1;
+    st [a1]+0, g2;
+// ---- end _wfe_argmax48
+#else
+    jsr _wfe_argmax48;
+    mv  a1, S(WS_BB);
+    mv  g0, g11;
+#endif
+    cmp g11, 0;
+    ld  g11, S(WS_BB + 2);          // bi  (dead when the jump is taken, as are g9 and g1)
+    jmp.eq wk;                      // the second half is the next slice
+    ld  g9, S(WS_BB);               // best |xc|^2
+    mv  g1, WK(O_YC);
+    add g0, g10, g11;
+    sl  g2, g11, 1;
+    st  S(WS_T1), g0;               // t1 = n_a + bi
+    add g1, g1, g2;
+    mv  a12, g1;                    // &YC[bi]
+    mv  a0, g1;
+    jsr dotw;                       // E_y = |YC[bi .. bi+128)|^2
+    mv  a1, g1;
+    mv  g1, 4;
+    // quality: 36 mp >= mr me 2^(xr + xe - xp), on 15-bit mantissas (wifi_fe.c quality)
+    //   q_mant(b): m = e ? (m24 >> 9) : 0, x = e - 141
+    ld  g10, S(WS_DRES);            // eb
+    sl  g1, g9, 1;
+    sl  g0, g9, 9;
+    sr  g1, g1, 24;
+    sr  g0, g0, 18;
+    or  g0, 0x4000;
+    cmp g1, 0;
+    sub g1, 141;                    // xp
+    sub.eq g0, g0, g0;              // mp
+    sl  g3, g10, 1;
+    sl  g2, g10, 9;
+    sr  g3, g3, 24;
+    sr  g2, g2, 18;
+    or  g2, 0x4000;
+    cmp g3, 0;
+    sub g3, 141;                    // xe
+    sub.eq g2, g2, g2;              // me
+    mv  g5, -13;                    // xr, mr of WFE_LREF_EB = 0x407BD535 (a constant: q_mant at assembly time)
+    mv  g4, 32234;
+    mpy g4, g4, g2;                 // rhs = mr me
+    sl  g6, g0, 5;
+    sl  g0, g0, 2;
+    add g0, g0, g6;                 // lhs = 36 mp
+    sub g1, g1, g5;
+    sub g1, g1, g3;                 // d = xp - xr - xe
+    mv  g7, 1;
+    sub g6, g6, g6;                 // ok = 0
+    mv  g2, g0;                     // A = lhs
+    mv  g3, g4;                     // B = rhs
+    cmp g1, 0;
+    sub g5, g6, g1;                 // -d
+    sl.ge g2, g2, g1;               // d >= 0: A = lhs << d
+    sr.lt g3, g3, g5;               // d < 0:  B = rhs >> -d
+    cmp g2, g3;
+    cmp g1, 11;
+    mv.hs g6, g7;
+    mv.ge g6, g7;                   // d >= 11
+    cmp g1, -31;
+    cmp g4, 0;
+    mv.le g6, g7;                   // -d >= 31
+    mv.eq g6, g7;                   // rhs == 0 (lhs != 0): 1
+    sub g5, g5, g5;
+    mv.eq g5, g7;                   // rz = (rhs == 0)
+    cmp g0, 0;
+    sub g9, g9, g9;
+    mv.eq g6, g5;                   // lhs == 0: ok = (rhs == 0)
+    cmp g6, 0;
+    mv  a0, a12;
+    mv  a1, a12;
+    jmp.eq tm_rej;
+    st  S(WS_F), g9;                // F = 0 unless accepted
+    add a1, 128;
+    jsr dotw;                       // R = sum conj(y) y[+64] over 64
+    mv  g1, 2;
+#ifdef WFE_PKTINFO
+    st  INFO(WI_EY), g10;
+#else
+    nop;
+#endif
+    ld  g0, S(WS_DRES);
+    ld  g1, S(WS_DRES + 2);
+    jsr ang22;                      // fine CFO angle a_f
+    mv  a0, WK(O_LTD);
+    ld  g11, S(WS_T1);              // (kept by the CORDIC)
+    ld  g1, S(WS_FC);
+    sl  g0, g0, 10;
+    mv  g3, 2;
+    st  S(WS_STATE), g3;
+    mv  g2, 2;
+    add g9, g0, g1;                 // F = Fc + (a_f << 10)
+    mv  g4, g11;
+    st  S(WS_F), g9;
+    sub g4, 4;
+#ifdef WFE_PKTINFO
+    st  INFO(WI_T1), g11;
+    st  INFO(WI_F), g9;
+#endif
+    jsr mixr;                       // LTF window 1 from t1 - 4
+    mv  g1, g9;
+    mv  g0, -4;
+    mv  a0, WK(O_LTD + 128);
+    mv  g4, g11;
+    add g4, 60;
+    mv  g2, 2;
+    sub g10, g10, g10;
+    st  S(WS_MSYM), g10;
+    mv  g11, 1;
+    jsr mixr;                       // window 2 from t1 + 60
+    mv  g1, g9;
+    mv  g0, 60;
+    jmp wk;
+    st  S(WS_POLM), g10;
+    st  S(WS_NBPSC), g11;
+tm_rej:                             // rejected: the search is already past it
+#ifdef WFE_PKTINFO
+    ld  g2, INFO(WI_NREJ);
+#endif
+    st  S(WS_STATE), g9;
+    st  S(WS_STALL), g9;
+    jmp wk;
+#ifdef WFE_PKTINFO
+    add g2, 1;
+    st  INFO(WI_NREJ), g2;
+#else
+    nop;
+    nop;
+#endif
+
+// ---- state 2: LTF FFTs, channel estimate, weights W, pilot vector V ------------------------------
+do_ltf:
+    // the FFT words of each window into R order (word q = bin 63 - q, docs/W24_SFO.md), in which the LTF kernels, V and
+    // every table below work: window 2 first (FFT -> OB -> Y2 at LYR + 128), then window 1 (FFT -> OB -> Y1 at LYR, the
+    // second window's place, consumed by then)
+    jsr _wfft64;                    // (in a0 = also the circular buffer, out a1: kernels/wifi_dsss/src/wds_au.sx)
+    mv  a0, WK(O_LTD + 128);
+    mv  a1, WK(O_OB);
+    jsr _wfe_brv;                   // (keeps every g register and a2)
+    mv  a0, WK(O_LYR + 254);
+    mv  a1, WK(O_OB);
+    mvD g7, 0x80008000;             // V's base sign at k = 21 (the FFT core and the LTF kernels keep g7; ht_ltf: 0)
+#if WFE_HT
+    mv  g11, 256;                   // wfe_ltf_h's input: Y1, Y2 (two blocks, half-words)
+do_ltf2:                            // (ht_ltf: g11 = 128, the HT-LTF's one window as Y1 and Y2: H = 2 Y L)
+#endif
+    jsr _wfft64;
+    mv  a0, WK(O_LTD);
+    mv  a1, WK(O_OB);
+    jsr _wfe_brv;
+    mv  a0, WK(O_LYR + 126);
+    mv  a1, WK(O_OB);
+#if WFE_HT
+    mv  a4, WK(O_LYR);
+    mv  a1, WK(O_LYR);
+    set.range a1, a4, g11;          // (wfe_ltf_h loads its four lines from a1 at once: a1 circular over g11 half-words,
+    jsr _wfe_ltf_h;                 //  the HT-LTF's 128 read Y1 twice) hh = (Y1 + Y2) L / 2, max |hh|
+    mv  a0, WK(O_HH);
+    mv  a2, _WFE_LH;
+    mv  a4, 0;
+    set.range a1, a4, 0;            // a1 linear again (a reset needs base 0)
+#else
+    mv  a2, _WFE_LH;
+    jsr _wfe_ltf_h;                 // hh = (Y1 + Y2) L / 2, max |hh|
+    mv  a0, WK(O_HH);
+    mv  a1, WK(O_LYR);
+#endif
+    sl  g0, g0, 17;
+    sr  g0, g0, 17;
+    ff1 g0, g0;                     // bitlen - 1 (ff1(0) = -1)
+    sl  g0, g0, 1;
+    rsub g0, 156;                   // 127 + 31 - 2 e_h, e_h = ff1 + 1
+    sl  g0, g0, 23;
+    sub g6, g6, g6;
+    st  WK(O_SCL), g0;              // SCL = F32 2^(15 - 2 e_h + 16), 0
+    st  WK(O_SCL + 2), g6;
+    mv  g5, 3;
+#if WFE_AUINL
+    mv  a0, _wfe_WB;
+    mv  a3, WK(O_SCL);
+// ---- _wfe_ltf_w2 inline (WFE_AUINL)
+    ld.laddr [a3]+0;                                        set.VRAincr rV, 0;
+    set.loop 4, iwfe_ltf_w2_W2_B, iwfe_ltf_w2_W2_E;         // quarters (hardware loop): rS0 = q HVR (set at the end of the previous quarter),
+    mv g2, HVR;                     // g2 = (q + 1) HVR, g3 = 4 VR + q HVR; rS0 advances 2 VR per rd (Y1[q], then Y2[q])
+    mv g3, 4*VR;
+                        ld.normal R6;                       set.VRAptr rS0, 0;  setA.VRAincr rS0, 2*VR;
+iwfe_ltf_w2_W2_B:
+                                                            set.prec half_fixed, half, half_fixed, single, single; loop_begin;
+                                                            set.Smode S0conj, S0hlinecplx, S1hlinecplx, S2zeros;
+                                                            clr.au;  mv.VRAptr rS1, g3;
+                        rd S0; rd S1;
+                        rd S0; rd S1;
+                                           cmac;
+                                           cmac;            set.VRAptr rV, 7*VR;
+    // the cmac -> wr wait holds the read set-up of the scaling step (read side only)
+                                                            set.Smode S0word, S1hlinecplx, S2zeros;
+                                                            set.VRAptr rS0, 6*VR;
+                                                            set.VRAptr rS1, 7*VR;
+                                           wr.hlinecplx;
+                                                            set.prec single, single, single, single, single;
+    add g3, HVR;
+                        rd S0; rd S1; rd S2;
+                                                            set.VRAptr rSt, 7;
+                                           cmad;
+                                                            mv.VRAptr rS0, g2;   // the next quarter's Y1
+    add g2, HVR;
+    fnop;
+                                           wr.hlinecplx;
+    fnop;
+    fnop;
+iwfe_ltf_w2_W2_E:
+    st.laddr [a0]+1;                                        loop_end;
+                                                            set.VRAincr rS0, 0;     // (the increment as before)
+    fnop;
+// ---- end _wfe_ltf_w2
+#else
+    jsr _wfe_ltf_w2;                // W = conj(H) 2^(15 - 2 e_h): Y1, Y2, L still in R0..R5 (keeps g5..g7)
+    mv  a0, _wfe_WB;
+    mv  a3, WK(O_SCL);
+#endif
+    mv  a3, WK(O_VB);
+    set.loop 64, 1;
+    mv  a4, WK(O_HH);
+    st  [a3]+2, g6;                                         loop_begin; loop_end;
+    // V[w] = base * hh[w] at the four pilots k = -21, -7, 7, 21: w = 20, 6, 56, 42 (R order, WFE_PILOT_W; dot lanes
+    // 4, 6, 8, 10), base = 1, 1, 1, -1 (WFE_PILOT_BASE: the sign flip of both SM16 halves); a3 = &V[64]
+    ld  g0, [a4+40];
+    ld  g1, [a4+12];
+    ld  g2, [a4+112];
+    ld  g3, [a4+84];
+    st  S(WS_STATE), g5;
+    st  [a3-88], g0;
+    st  [a3-116], g1;
+    xor g3, g3, g7;
+#if WFE_QAM
+    st  [a3-16], g2;
+    st  [a3-44], g3;
+    // 16-QAM thresholds of the frame (docs/OFDM_RATES_PLAN.md section 7): R2 = Re(hh W) per bin at OB (vmult), its data
+    // carriers' real parts into the line Tu (IPPU _wfe_igt, the gather's argument block with Tu as argument +2),
+    // E_T = the F16 exponent field of max |R2| (extrema engine) into WS_KAP (qkap reads it at the L-SIG)
+    mv  a0, WK(O_OB);
+    mv  a1, WK(O_HH);
+    jsr _chp_chf_csp_vmult_asm;     // R2 = hh W (LYB is free now)
+    mv  a2, _wfe_WB;
+    mv  g0, 2;
+    ld  g3, IGA_WORD;
+    mv  g1, _wfe_igt;
+    bset g1, g1, 31;
+    jsr _wfe_absmax_f16;            // max |R2| (extrema engine; keeps g1..g7)
+    mv  a0, WK(O_OB);
+    mv  a5, S(WS_IGTO);             // (the wait's time-out counter)
+    sl  g0, g0, 17;
+    mv  g2, IG_SPINS;
+#if WFE_HT
+    ld  g4, S(WS_GD);               // the HT-LTF: E_T - d, as the L-SIG hook leaves a legacy frame's (0 at an L-LTF)
+#endif
+    jsr _wipw;                      // bounded wait for _wfe_igt (kernels/wifi_dsss/src/wds_au.sx; keeps g0)
+    mvip R_IPARG, g3;                 // (the slots start the job)
+    mvip R_IPCTL, g1;
+#if WFE_HT
+    sr  g0, g0, 27;                 // E_T
+    jmp wk;
+    sub g0, g0, g4;
+    st  S(WS_KAP), g0;
+#else
+    jmp wk;
+    sr  g0, g0, 27;                 // E_T
+    st  S(WS_KAP), g0;
+#endif
+#else
+    jmp wk;
+    st  [a3-16], g2;
+    st  [a3-44], g3;
+#endif
+
+// ---- state 3: one OFDM symbol (m = 0: L-SIG) -------------------------------------------------------
+do_sym:                             // g3 = m, g1 = F (loaded in the delay slots of the jump here)
+    ATB 0
+#if WFE_HT
+    ld  g9, S(WS_HTS);              // (g9: loaded again below)
+#endif
+    ld  g4, S(WS_T1);
+    mv  g2, 2;
+    sl  g5, g3, 6;
+    sl  g6, g3, 4;
+#if WFE_HT
+    sl  g9, g9, 12;
+    add g9, g9, g3;                 // 4096 WS_HTS + m (m < 4096; 8 WS_HTS + m took a legacy frame's
+                                    //  symbol 20 for the HT-LTF: an endless loop)
+#endif
+    add g0, g5, g6;                 // 80 m
+    add g0, 140;                    // phase = w - t1 = 128 + 80 m + 16 - 4
+    ATB 7
+    jsr mixr;
+    mv  a0, WK(O_TD);
+    add g4, g4, g0;                 // w = t1 + 128 + 80 m + 16 - 4
+    ATE 7
+#if WFE_HT
+    cmp g9, 4096 * 2 + 4;           // an HT frame's symbol 4: the HT-LTF (TD = its derotated window)
+    mv  g0, 0x3800;                 // (ht_ltf: L / 2 = 0.5 and -0.5 as F16, the HT-LTF's +-27, +-28)
+    jmp.eq ht_ltf;
+    mv  g1, 0xB800;
+    nop;
+#endif
+    ATB 1
+    jsr _wfft64;
+    mv  a0, WK(O_TD);
+    mv  a1, WK(O_ZB);
+    ATE 1
+#if WFE_SFO
+    ATB 2
+    // the sampling-clock drift (LO and sample clock from one crystal: epsilon = CFO / f_c): symbol m's window sits
+    // (m + 1) 80 epsilon samples off, carrier k turned by exp(+j 2 pi k (m + 1) 80 epsilon / 64); undone by the vendor
+    // mixer (wifi_fe.c, python: sfo_ramp). FFT words (ZB) -> R order (TD: word q = bin 63 - q, one wfe_brv) -> mixer ->
+    // Y (YB, R order; everything after works in it, docs/W24_SFO.md). One mixer call over k = 31 .. -32 (descending): its
+    // input from TD's second line (k = 31..0) on, TD as its circular buffer (the second line read is k = -1..-32), its
+    // output from YB's second line on with YB as a0's circular buffer; frequency -(m + 1) (F >> 16) WFE_SFO_K, NCO count
+    // -31 + n = -k: the accumulator of carrier k is (-S)(-k) = S k, the old bin-order call's (frequency S, count k).
+    ld  g1, S(WS_F);
+    ld  g4, S(WS_MSYM);
+#if WFE_HT
+    ld  g5, S(WS_HTS);
+#endif
+    mv  g0, -31;
+    mv  g2, 2;
+    sr.s g1, g1, 16;
+    rsub g4, -1;                    // -(m + 1)
+#if WFE_HT
+    cmp g5, 2;
+    mv  g5, HT_M0;
+    add.eq g4, g4, g5;              // HT DATA: -((m + 1) - 5), the symbols since the HT-LTF
+#endif
+    mpy g1, WFE_SFO_K;
+    mv  g3, 128;                    // two lines (half-words): the circular buffers of the mixer's input and output
+    ATB 12
+    jsr _wfe_brv;                   // (keeps every g register)
+    mv  a0, WK(O_TD + 126);
+    mv  a1, WK(O_ZB);
+    ATE 12
+    mpy g1, g1, g4;                 // the NCO frequency
+    mv  a4, WK(O_YB);
+    set.range a0, a4, g3;
+    mv  a2, WK(O_TD);
+    ATB 13
+    jsr _mixerc_asm;                // (out a0, in a1, circular buffer a2 of g3 half-words, count g0, freq g1, lines g2;
+    mv  a0, WK(O_YB + 64);          //  keeps g1..g3, advances a0 by its lines; a2 is clobbered: rS2)
+    mv  a1, WK(O_TD + 64);
+    ATE 13
+    mv  a4, 0;
+    set.range a0, a4, 0;            // a0 linear again (a reset needs base 0)
+    ATE 2
+#else
+    jsr _wfe_brv;                   // FFT words -> R order
+    mv  a0, WK(O_YB + 126);
+    mv  a1, WK(O_ZB);
+#endif
+    mv  a0, WK(O_ZB);
+    mv  g0, 2;
+    jsr _chp_chf_csp_vmult_asm;     // Z = Y W
+    mv  a1, WK(O_YB);
+    mv  a2, _wfe_WB;
+#if WFE_HT
+    // an HT DATA symbol n = m - 5: the pilots are Psi_{(j + n) mod 4} p_{n+3}, Psi = (1, 1, 1, -1) at k = -21, -7, 7, 21:
+    // the -1 sits at pilot j = (3 - n) mod 4; V has no base sign (ht_ltf): that pilot of Y is negated for the pilot sum
+    // (Z is made). Its half-word in Y (R order) by m & 3 (0x0C705428: k = -21, 21, 7, -7 at words 20, 42, 56, 6); no flip
+    // otherwise
+    ld  g5, S(WS_MSYM);
+    ld  g4, S(WS_HTS);
+    mvD g7, 0x0C705428;
+    mvD g6, 0x80008000;
+    sl  g5, g5, 30;
+    cmp g4, 2;
+    sr  g5, g5, 27;                 // 8 (m & 3)
+    sub.ne g6, g6, g6;
+    sr  g7, g7, g5;
+    mv  a3, WK(O_YB);
+    sl  g7, g7, 24;
+    sr  g7, g7, 24;
+    ld  g0, [a3+g7];
+    mv  a0, WK(O_VB);
+    nop;
+    nop;
+    xor g0, g0, g6;
+    st  [a3+g7], g0;
+#else
+    mv  a0, WK(O_VB);
+#endif
+    ATB 14
+    jsr dotw;                       // P = sum V conj(H) Y over the pilots (two lines: each pilot alone in its lane,
+    mv  a1, WK(O_YB);               //  lanes 4, 6, 8, 10 for k = -21, -7, 7, 21, the old one-line sum's order)
+    mv  g1, 2;
+    ATE 14
+    ld  g0, S(WS_DRES);             // pb0
+    ld  g1, S(WS_DRES + 2);         // pb1
+    ld  g9, S(WS_MSYM);
+    ld  g11, S(WS_SP);
+    ld  g10, S(WS_POLM);
+#if WFE_HT
+    ld  g6, S(WS_HTS);              // (the sp of the first HT DATA symbol, below)
+    ld  g7, S(WS_CLIPD);
+#endif
+    sl  g2, g0, 1;
+    sl  g3, g1, 1;
+    sr  g2, g2, 24;                 // e0
+    sr  g3, g3, 24;                 // e1
+    mv  g4, g2;
+    cmp g2, g3;
+    sr  g5, g10, 5;
+    mv.lo g4, g3;                   // e = max
+    cmp g4, 103;
+    sub g4, 102;                    // e - 127 + K_PIL + 1
+    sub.lo g4, g4, g4;
+    cmp g9, 0;
+    add g4, 3;                      // + SP_OFF
+    mv.eq g11, g4;                  // L-SIG: sp
+#if WFE_HT
+    cmp g6, 2;                      // the first HT DATA symbol (the HT-LTF's channel): sp again, - d (BPSK / QPSK:
+                                    // WS_CLIPD = d << 10; 16 / 64-QAM: 0)
+    sr  g7, g7, 10;
+    cmp.eq g9, HT_M0;
+    sub g7, g4, g7;
+    mv.eq g11, g7;
+#endif
+    st  S(WS_SP), g11;
+    mv  a0, _WFE_POL_NEG;
+    ld.x2 g5, [a0+g5];
+    rsub g11, 24;                   // k = K_PIL - sp
+    add g7, g2, g11;                // e0 + k
+    add g4, g3, g11;                // e1 + k
+    sl  g6, g11, 23;
+    // AB[0] = f32_scale(pb0, k, pneg), AB[1] = f32_scale(pb1, k, pneg ^ 0x80000000): the exponent field
+    // + k (no carry: 0 < e + k < 256), the sign ^ p; 0 when e = 0 or e + k <= 0
+    add g0, g0, g6;
+    add g1, g1, g6;
+    sr  g5, g5, g10;                // polarity bit p_m at bit 0 (the count is pol_m & 31)
+    not g6, g5;
+    sl  g5, g5, 31;                 // pneg
+    sl  g6, g6, 31;
+    xor g0, g0, g5;
+    xor g1, g1, g6;
+    cmp g2, 0;
+    cmp g7, 0;
+    sub.eq g0, g0, g0;
+    sub.le g0, g0, g0;
+#if WFE_HT
+    ld  g6, S(WS_HTS);              // (g6 is free from here)
+#endif
+    cmp g3, 0;
+    cmp g4, 0;
+    sub.eq g1, g1, g1;
+    sub.le g1, g1, g1;
+#if WFE_HT
+    cmp g6, 2;
+    st  WK(O_AB), g0;
+    cmp.eq g9, HT_M0;
+    st  WK(O_AB + 2), g1;
+    jsr.eq qkap;                    // the first HT DATA symbol: kappa from its a (16 / 64-QAM; harmless otherwise)
+    mv  a0, WK(O_OB);               // (qkap keeps a0)
+#if WFE_QAMAMP
+    mv  g0, 1;                      // (W34: qkap returns g0 = 1 too)
+#else
+    nop;
+    mv  g0, 1;
+#endif
+#else
+    st  WK(O_AB), g0;
+    st  WK(O_AB + 2), g1;
+    mv  g0, 1;
+    mv  a0, WK(O_OB);
+#endif
+    ATB 4
+    ATB 11
+#if WFE_AUINL
+    mv  a1, WK(O_ZB);
+    mv  a2, WK(O_AB);
+// ---- _chp_chp_csp_vMultiSclr inline (WFE_AUINL)
+							    ld [a2]+1;			clr.VRA;    
+	set.VRAincr rS1, 32;	    ld.laddr [a1]+1;
+	setB.VRAptr rS0, 128;	    ld.laddr [a1]+1;
+							    					ld.h2l R2;		set.prec single, half, half, single, half; 
+							    ld.laddr [a1]+1;	ld.h2l R0;		set.Smode S0word, S1hlinecplx, S2zeros;
+	set.VRArange1 rS1, 0, 96;						ld.l2h_h2l R0;
+								ld.laddr [a1]+1;					rd S0; rd S1; rd S2;
+	set.VRArange1 rV, 256, 480;						ld.h2l_l2h R0;	rd S1;
+	set.VRAincr rV, 32;			ld.laddr [a1]+1;					rd S1;	cmad;
+	set.VRArange1 rSt, 4, 7;						ld.l2h_h2l R0;	rd S1;	cmad;
+	setB.VRAptr rV, 256;		ld.laddr [a1]+1;					rd S1;	cmad;
+	set.loop g0, 4;									ld.h2l_l2h R0;	rd S1;	cmad;
+								ld.laddr [a1]+1;					rd S1;	cmad;	wr.hlinecplx;
+	set.VRAincr rSt, 1;			setA.VRAptr rSt, 4;	ld.l2h_h2l R0;	rd S1;	cmad;	wr.hlinecplx;
+								ld.laddr [a1]+1;					rd S1;	cmad;	wr.hlinecplx;	loop_begin;
+								st.laddr [a0]+1;	ld.h2l_l2h R0;	rd S1;	cmad;	wr.hlinecplx;
+								ld.laddr [a1]+1;					rd S1;	cmad;	wr.hlinecplx;
+								st.laddr [a0]+1;	ld.l2h_h2l R0;	rd S1;	cmad;	wr.hlinecplx;	loop_end;
+						                       
+    fnop;
+    fnop;        
+// =============================================================================
+// ---- end _chp_chp_csp_vMultiSclr
+#else
+    jsr _chp_chp_csp_vMultiSclr;    // O = Z a
+    mv  a1, WK(O_ZB);
+    mv  a2, WK(O_AB);
+#endif
+    ATE 11
+#if WFE_IG
+    // the 48 data carriers on the IPPU (O -> its IPPU staging copy -> Q), in parallel with the extrema engine
+    ld  g10, S(WS_NBPSC);
+    ld  g2, IGA_WORD;
+    ld  g4, S(WS_CLIPD);            // the frame's clip level increment (kept by absmax; _wipw clobbers g1..g3 only)
+    mv  g1, _wfe_ig1;               // (relocated IPPU program addresses; an assembler-time label difference
+    mv  g3, _wfe_ig2;               // is not in the unit IPPUCONTROL takes)
+    cmp g10, 1;                     // (3 packets after its load)
+    bset g1, g1, 31;                // IPPU_PEND_NONE: start at once; bit 24 = 0: legacy addressing
+    bset g3, g3, 31;
+    mv.ne g1, g3;                   // QPSK, 16-QAM  (a predicated op must not share the packet of its cmp)
+    mvip R_IPARG, g2;
+    mvip R_IPCTL, g1;                 // start
+    jsr _wfe_absmax_f16;            // max |O| (extrema engine)
+    mv  a0, WK(O_OB);
+    mv  a5, S(WS_IGTO);             // (the wait's time-out counter)
+    sl  g0, g0, 17;
+#if WRX_PRE
+    // while the IPPU gathers: the decoder lays down the previous symbol's chunk now (_wfe_pre_hook, kernels/wifi_dec
+    // wifi_dec_fint.sx; its push of this symbol then finds nothing pending). Not for 64-QAM: there the chunk overlaps the IPPU's
+    // LLR order (wfe_qam, the decoder's WIFI_DEC_SRC_WAIT). The hook keeps g8..g11 (C convention), not g4 / a5.
+    cmp g10, 6;
+    sr  g11, g0, 17;                // max |O| & 0x7FFF
+    ATB 10
+    jsr.ne _wfe_pre_hook;           // (its g1, g2 from the slots; harmless when not taken)
+    ld  g1, _wrx_frm + FO_PEND;
+    ld  g2, _wrx_frm + FO_SYM_LEFT;
+    ATE 10
+    ATB 3
+    ld  g4, S(WS_CLIPD);            // (the hook clobbers it; _wipw keeps it)
+    jsr _wipw;
+    mv  a5, S(WS_IGTO);
+    mv  g2, IG_SPINS;
+    ATE 3
+#else
+    ATB 10
+    jsr _wipw;                      // bounded wait (kernels/wifi_dsss/src/wds_au.sx; this symbol's Q is lost on a
+    sr  g11, g0, 17;                // max |O| & 0x7FFF                                   time-out: aborted, counted)
+    mv  g2, IG_SPINS;
+    ATE 10
+#endif
+    sub g11, g11, g4;               // max |O| - WS_CLIPD (below 0: a clip pass that changes nothing)
+    mv  g1, g4;                     // clip_q's level increment
+    cmp g11, CLIP;                  // (the clip test below: |O| > CLIP + WS_CLIPD)
+#if WFE_HT
+    mv  g0, 52;                     // (an HT symbol's 52 carriers; a legacy one's words 48..51 are zeros)
+#else
+    mv  g0, 48;
+#endif
+#else
+    jsr _wfe_absmax_f16;            // max |O| (extrema engine)
+    mv  a0, WK(O_OB);
+    ld  g10, S(WS_NBPSC);
+    sl  g0, g0, 17;
+    sr  g11, g0, 17;                // max |O| & 0x7FFF
+    mv  g0, g10;  // lint:ok: the load sits in the delay slot of the call before
+    mv  a2, _WFE_DATA_HW;
+    jsr _wfe_gather;                // the 48 data carriers
+    mv  a0, WK(O_QB);
+    mv  a1, WK(O_OB);
+    ld  g1, S(WS_CLIPD);            // the frame's clip level increment (clip_q's g1; usable 3 packets later, nops pair)
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    sub g11, g11, g1;               // max |O| - WS_CLIPD (below 0: a clip pass that changes nothing)
+    cmp g11, CLIP;
+    mv  g0, 48;
+#endif
+    ATE 4
+    // clip |.| to CLIP in every half-word of the gathered words (rare: the extrema engine saw an |O| above
+    // the clip level): all 48 words of the QPSK layout (BPSK uses 24 of them, the rest is scratch).
+    jsr.hi _wfe_clip_q;             // src/wfe_scalar.sx (keeps a1)
+    mv  a0, WK(O_QB);
+    mv  a1, WK(O_LLR);
+#if WFE_QAM
+    // the LLRs of every modulation by wfe_qam (src/wfe_au.sx); 16-QAM with kappa and the packing scale from qkap (L-SIG)
+    ATB 5
+    jsr _wfe_qam;
+    mv  g1, g10;
+    mv  a0, WK(O_QB);
+    ATE 5
+#else
+    mv  a0, WK(O_QB);
+    mvD g0, 0x41800000;             // 16.0f
+    jsr _qamLlrPack;                // the vendor's qamDemodQpsk is this jump with the set.prec in its slot: called
+    mv  g1, g10;                    // directly, the 48-B wrapper is not linked
+    set.prec single, half, half, single, half_fixed;
+#endif
+#if WFE_HT
+    // HT-mixed? symbol 1 of a frame whose L-SIG says BPSK, not yet known: htdet gathers the imaginary halves too and
+    // returns a0 = the LLRs to pass (WS_HTS = 1: the QBPSK ones, HT-SIG1)
+    ATB 6
+    ld  g2, S(WS_NBPSC);
+    ld  g0, S(WS_MSYM);
+    ld  g1, S(WS_HTS);
+    mv  a0, WK(O_LLR);
+    sub g2, 1;
+    sub g0, 1;
+    or  g1, g1, g2;
+    or  g0, g0, g1;                 // (m - 1) | WS_HTS | (N_BPSC - 1): 0 exactly at symbol 1 of a BPSK frame, not yet known
+#if WFE_AUINL
+    cmp g0, 0;
+    ld  g0, S(WS_MSYM);             // (W34: in the flag gap; htdet returns it again on both of its paths)
+    jsr.eq htdet;
+    nop;
+    nop;
+    ATE 6
+    ATE 0
+    jsr _wfe_llr_out;
+    mv  a0, WK(O_LLR);
+    nop;
+#else
+    cmp g0, 0;
+    nop;
+    jsr.eq htdet;
+    nop;
+    nop;
+    ATE 6
+    ATE 0
+    ld  g0, S(WS_MSYM);
+    jsr _wfe_llr_out;
+    mv  a0, WK(O_LLR);
+    nop;
+#endif
+#else
+    ATE 0
+    ld  g0, S(WS_MSYM);             // (n = 12 N_BPSC is not passed: kernels/wifi_rx's wfe_llr_out does not read it)
+    jsr _wfe_llr_out;
+    mv  a0, WK(O_LLR);
+    nop;
+#endif
+    ld  g9, S(WS_MSYM);
+    ld  g10, S(WS_T1);
+    ld  g11, S(WS_NSYM);
+    ld  g1, S(WS_POLM);
+    cmp g9, 0;
+    add g10, 208;                   // t1 + 208
+    jmp.ne sy_next;
+    mv  a1, S(WS_NBPSC);
+    add g9, 1;
+#if WFE_QAM && !WFE_QAM64
+    // qkap (inline): kappa and the 16-QAM packing scale G (F16 bits, WS_KAP: kappa | G << 16) of every frame from AB = a
+    // of its L-SIG symbol (fxp.qam_kappa16; at the L-SIG |a| is in [2^-4, 2^-2.5): the pilot normalisation sp): m = K |(f2fix(re,
+    // 18) >> 2, f2fix(im, 18) >> 2)| by angk and the shared CORDIC (K = 1.64676, m < 19100), x = (m C) >> 18 with C =
+    // round(2/sqrt(10) / K 2^16) = 25170 (x < 2^11), kappa = x 2^-14 = 2 (x 2^-15): fix2float, F16 (exact), exponent + 1;
+    // G = 2^(137 - E - E_T), F16 exponent field (152 - E - E_T) & 31 (E: the F32 exponent field of x 2^-15, E_T: max |R2|'s
+    // F16 exponent field, left in WS_KAP by the LTF unit; the field is in 13..19 for every frame: E is 121 or 122 at the
+    // L-SIG, E_T is 12..17). Clobbers g0..g7, a4 (a1 survives: the hook's argument).
+    ld  g0, WK(O_AB);
+    ld  g1, WK(O_AB + 2);
+    jsr angk;                       // g4 = min(K |(f2fix(re, 18) >> 2, f2fix(im, 18) >> 2)|, 32767)
+    mv  g7, 18;
+    nop;
+    ld  g7, S(WS_KAP);              // E_T
+#ifdef WFE_QAM_NEG
+    mv  g5, 6292;                   // negative control of the 16-QAM path (tests: must FAIL): C / 4
+#else
+    mv  g5, 25170;
+#endif
+    mpy g4, g4, g5;
+    mv  g6, 152;
+    sub g6, g6, g7;
+    nop;
+    sr  g4, g4, 18;                 // x
+    fix2float g4, g4;               // x 2^-15
+    floatsptofloathp g5, g4;
+    sr  g4, g4, 23;                 // E
+    sub g6, g6, g4;
+    add g5, 1024;                   // kappa = 2 (x 2^-15) as F16
+    sl  g6, g6, 27;
+    sr  g6, g6, 1;                  // G = 2^((152 - E - E_T) - 15) as F16, at bits 31..16
+    or  g5, g5, g6;
+    st  S(WS_KAP), g5;
+#endif
+    jsr _wfe_sig_hook;              // N_SYM, N_BPSC from the L-SIG
+    st  _wrt_hold, g9;              // a frame is being demodulated: the DSSS receiver does not search (wifi_cordic_asm.sx)
+    mv  a0, WK(O_LLR);
+#if WFE_QAM64 && WFE_HT
+    // qkap after the hook (the routine below: the HT frames' first DATA symbol calls it too). (The first op must not
+    // read g0: the station's hook, kernels/wifi_sta wifi_rx_sig_hook, loads it in its rts packet.)
+    nop;
+    nop;
+    st  S(WS_NSYM), g0;
+    jsr qkap;
+    mv  g11, g0;
+    mv  g9, 1;                      // m + 1
+    ld  g1, S(WS_NBPSC);            // (for the N_BPSC test below)
+    cmp g11, 0;
+    nop;                            // (the jumps below read the flags of the op two before them)
+#elif WFE_QAM64
+    // qkap (inline) after the hook: as above, the constant C by N_BPSC (fxp.qam_kappa): 25170 (2/sqrt(10) / K 2^16,
+    // 16-QAM) or 24563 (4/sqrt(42) / K 2^16, 64-QAM: kappa for the inner bit b1; b2 takes kappa / 2 in wfe_qam), chosen
+    // before the CORDIC into g9 (m + 1 = 1, set again after it). Every frame (used by 16 / 64-QAM frames only).
+    // Clobbers g0..g7, a4; g11 = N_SYM. (The first op must not read g0: the station's hook, kernels/wifi_sta
+    // wifi_rx_sig_hook, loads it in its rts packet.)
+    ld  g3, S(WS_NBPSC);
+    ld  g1, WK(O_AB + 2);
+    st  S(WS_NSYM), g0;
+    mv  g11, g0;
+    ld  g0, WK(O_AB);
+#ifdef WFE_QAM_NEG
+    mv  g9, 6292;                   // negative control of the QAM path (tests: must FAIL): C / 4
+    mv  g2, 6140;
+#else
+    mv  g9, 25170;
+    mv  g2, 24563;
+#endif
+    cmp g3, 6;
+    jsr angk;                       // g4 = min(K |(f2fix(re, 18) >> 2, f2fix(im, 18) >> 2)|, 32767)
+    mv  g7, 18;
+    mv.eq g9, g2;                   // 64-QAM (the flags of cmp g3, 6)
+    ld  g7, S(WS_KAP);              // E_T
+    mv  g6, 152;
+    mpy g4, g4, g9;
+    mv  g9, 1;                      // m + 1
+    sub g6, g6, g7;
+    ld  g1, S(WS_NBPSC);            // (for the N_BPSC test below)
+    sr  g4, g4, 18;                 // x
+    fix2float g4, g4;               // x 2^-15
+    floatsptofloathp g5, g4;
+    sr  g4, g4, 23;                 // E
+    sub g6, g6, g4;
+    add g5, 1024;                   // kappa = 2 (x 2^-15) as F16
+    sl  g6, g6, 27;
+    sr  g6, g6, 1;                  // G = 2^((152 - E - E_T) - 15) as F16, at bits 31..16
+    cmp g11, 0;
+    or  g5, g5, g6;
+    st  S(WS_KAP), g5;
+#else
+    ld  g1, S(WS_NBPSC);
+    cmp g0, 0;
+    st  S(WS_NSYM), g0;
+    mv  g11, g0;
+#endif
+    jmp.lt sy_fin0;                 // invalid L-SIG: resume after it
+    jmp.eq sy_finn;                 // no symbols  (never both)
+    cmp g1, WFE_MAX_BPSC;
+    ld  g1, S(WS_POLM);
+    jmp.hi sy_finn2;                // not demodulated: hold off for the frame
+    sl  g0, g11, 6;                 // (the first two ops of sy_finn)
+    sl  g2, g11, 4;
+sy_next:                            // g9 = m + 1, g1 = pol_m
+    cmp g9, g11;
+    add g1, 1;
+    jmp.hi sy_finn;                 // m > nsym: frame done
+#if WFE_QAM64
+    st  S(WS_MSYM), g9;
+    cmp g1, 127;
+    sl  g5, g9, 6;
+    sub.eq g1, g1, g1;              // (the flags of cmp g1, 127)
+    sl  g6, g9, 4;
+    st  S(WS_POLM), g1;
+    add g5, g5, g6;                 // 80 m
+    add g5, g5, g10;
+    jmp sy_try;                     // the next symbol straight away if its samples are in (state 3: what wk would do)
+    sub g5, 68;                     // t1 + 140 + 80 m (g10 = t1 + 208)
+    ld  g2, _wrt_left;
+#else
+    st  S(WS_MSYM), g9;
+    cmp g1, 127;
+    jmp wk;
+    sub.eq g1, g1, g1;
+    st  S(WS_POLM), g1;
+#endif
+sy_finn:                            // end = t1 + 208 + 80 nsym
+    sl  g0, g11, 6;
+    sl  g2, g11, 4;
+sy_finn2:
+    add g10, g10, g0;
+    add g10, g10, g2;
+sy_fin0:                            // finish_packet(end = g10): pos = end rounded up to 16
+    add g10, 15;
+    sr  g10, g10, 4;
+    sl  g10, g10, 4;
+    sub g0, g0, g0;
+    st  S(WS_POS), g10;
+    st  S(WS_RUN), g0;
+    st  S(WS_PA), g0;
+    st  S(WS_STALL), g0;
+#if WFE_HOLD1
+    mv  g7, -1;
+    st  _wrt_hold, g7;              // -1: the station core keeps the DSSS receiver off for this push too, then clears it
+#else
+    st  _wrt_hold, g0;
+#endif
+    st  S(WS_CLIPD), g0;            // the next L-SIG at WFE_LLR_CLIP (the hook's LLR gain is per frame)
+#if WFE_HT
+    // the legacy state: no HT, d 0, LH 0 at +-27, +-28, the gathers' legacy line and counts
+    ld  g1, IGA_WORD;
+    mv  g2, 47;
+    mv  g3, 15;
+    st  S(WS_HTS), g0;
+    st  S(WS_GD), g0;
+    sub g1, (WFE_IG_ARG - WFE_IG_HW) / 2;
+    st  _WFE_LH + 2 * 27, g0;
+    st  _WFE_LH + 2 * 26, g0;
+    st  _WFE_LH + 2 * 36, g0;
+    st  _WFE_LH + 2 * 35, g0;
+    st  _wfe_ipb + WFE_IG_LINE, g1;
+    st  _wfe_ipb + WFE_IG_CNT, g2;
+    st  _wfe_ipb + WFE_IG_CNT2, g3;
+#endif
+    jmp wk;
+    st  S(WS_HOLD), g0;
+    st  S(WS_STATE), g0;
+
+#if WFE_HT
+// ---- ht_ltf: symbol 4 of an HT-mixed frame, the HT-LTF (one symbol, TD = its derotated window): the LTF unit (do_ltf2)
+// on it -- both 'LTF FFTs' of the one window, LH with the HT-LTF's +-27, +-28 (g0 = 0.5, g1 = -0.5 as F16 from the
+// jump's slots), V without the base sign, the threshold line over the 52 HT carriers; the gathers' HT line set from
+// here to the frame end (sy_fin0 restores the legacy one); the HT DATA symbols follow from m = 5 (WS_MSYM)
+ht_ltf:
+    ld  g2, IGA_WORD;
+    st  _WFE_LH + 2 * 27, g0;       // R-order word 27: k = -28
+    st  _WFE_LH + 2 * 26, g0;       // k = -27
+    st  _WFE_LH + 2 * 36, g1;       // k = 27
+    st  _WFE_LH + 2 * 35, g1;       // k = 28
+    mv  g3, 51;
+    mv  g4, 19;
+    sub g7, g7, g7;                 // V without the base sign (do_sym flips Y's pilot instead)
+    add g2, (WFE_IG_HH - WFE_IG_ARG) / 2;   // the HT half-word line (its word line follows)
+    mv  g5, HT_M0;
+    st  _wfe_ipb + WFE_IG_LINE, g2;
+    st  _wfe_ipb + WFE_IG_CNT, g3;
+    st  _wfe_ipb + WFE_IG_CNT2, g4;
+    jmp do_ltf2;
+    st  S(WS_MSYM), g5;
+    mv  g11, 128;                   // (Y2 = Y1: wfe_ltf_h reads the one block twice)
+
+// ---- htdet (do_sym, symbol 1, N_BPSC 1, WS_HTS 0): the QBPSK test. Q holds the (clipped) real halves of the 48 data
+// carriers, their LLRs are at LLR. The IPPU gathers the imaginary halves (the Im line) into Q; the larger max |.|
+// (extrema engine; the pilots are not among the data carriers) decides: imaginary -> HT-SIG1: WS_HTS = 1, the Im line
+// stays for symbol 2, the imaginary halves' BPSK LLRs (not clipped: the FECU saturates at 7 anyway) replace the
+// symbol's at LLR (wfe_qam, a tail call); else the legacy line again. Clobbers g0..g7, g10, a0..a5.
+htdet:
+    ld  g2, IGA_WORD;
+    mv  g1, _wfe_ig1;
+    bset g1, g1, 31;                // IPPU_PEND_NONE
+    mv  a0, WK(O_QB);
+    mv  g3, g2;
+    add g3, (WFE_IG_IM - WFE_IG_ARG) / 2;
+    st  _wfe_ipb + WFE_IG_LINE, g3; // (the Im line; written well before the job reads it)
+    jsr _wfe_absmax_l1;             // max |Re| of the data carriers (Q line 0)
+    mv  a5, S(WS_IGTO);
+    mvip R_IPARG, g2;
+    sl  g10, g0, 17;
+    sr  g10, g10, 17;               // & 0x7FFF
+    mvip R_IPCTL, g1;               // start: the imaginary halves
+    jsr _wipw;
+    mv  g2, IG_SPINS;
+    mv  a0, WK(O_QB);
+    jsr _wfe_absmax_l1;             // max |Im|
+    ld  g2, IGA_WORD;
+    nop;
+    sl  g0, g0, 17;
+    sr  g0, g0, 17;
+    sub g2, (WFE_IG_ARG - WFE_IG_HW) / 2;
+    cmp g0, g10;
+    mv  g1, 1;
+    jmp.hi hd_ht;                   // max |Im| > max |Re|: QBPSK
+    mv  a0, WK(O_QB);
+    mv  a1, WK(O_LLR);
+    st  _wfe_ipb + WFE_IG_LINE, g2; rts;   // legacy: the hw line again
+#if WFE_AUINL
+    ld  g0, S(WS_MSYM);             // (W34: do_sym's wfe_llr_out argument)
+#else
+    nop;
+#endif
+    nop;
+hd_ht:
+    jmp _wfe_qam;                   // the BPSK LLRs of the imaginary halves (g1 = 1) into LLR; its rts is htdet's
+    st  S(WS_HTS), g1;
+#if WFE_AUINL
+    ld  g0, S(WS_MSYM);             // (W34: do_sym's wfe_llr_out argument; wfe_qam keeps g0)
+#else
+    nop;
+#endif
+#endif
+#if WFE_QAM64 && WFE_HT
+// ---- qkap: kappa | G << 16 into WS_KAP from AB = a (the L-SIG symbol's after its hook; an HT frame's first DATA
+// symbol's), the constant C by N_BPSC (fxp.qam_kappa): 25170 (2/sqrt(10) / K 2^16, 16-QAM) or 24563 (4/sqrt(42) /
+// K 2^16, 64-QAM: kappa for the inner bit b1; b2 takes kappa / 2 in wfe_qam); E_T - d in WS_KAP (the LTF unit, the
+// hooks). m = K |(f2fix(re, 18) >> 2, f2fix(im, 18) >> 2)| by angk and the shared CORDIC, x = (m C) >> 18, kappa = 2 (x
+// 2^-15) as F16, G = 2^((152 - E - E_T) - 15) as F16 at bits 31..16 (E: the F32 exponent field of x 2^-15). Clobbers
+// g0..g7, a4.
+qkap:
+    ld  g0, WK(O_AB);
+    ld  g1, WK(O_AB + 2);
+#if !WFE_QAMAMP
+    nop;
+#endif
+    jsr angk;                       // (W34: angk's first reads of g0 / g1 are 4 packets after their loads)                       // g4 = min(K |(f2fix(re, 18) >> 2, f2fix(im, 18) >> 2)|, 32767)
+    mv  g7, 18;
+#if WFE_QAMAMP
+    mv  a0, WK(O_VB);               // (angk keeps a0)
+    // W34 (docs/W34_PRAM_AMP.md, fxp.qam_kappa_amp): an HT frame's thresholds follow its DATA / training amplitude ratio
+    // g. S = Re sum |V|^2 (the pilot dot product of V with itself: |P| at g = 1), d = (f2fix(S, 40 - sp) QAM_AMP_K) >> 14
+    // = K |a|_1 2^16, t = (3 m - d) >> 1 (m if 3 m - d <= 0), x = (t C) >> 18: kappa' = C (1.5 |a| - 0.5 |a|_1), half of the first-order
+    // correction C (2 |a| - |a|_1) ~ C |a|^2 / |a|_1 (one symbol's pilots: the full one doubles their noise), once per
+    // frame at its first HT DATA symbol (g9 = HT_M0); the legacy L-SIG's call (g9 = 1, the caller's slot) jumps past
+    // it with t = m (legacy frames as before W34, at the old cost).
+    // (The dot product keeps g3..g7: m in g4 / g6; f2fix clobbers g2..g4.)
+    cmp g9, HT_M0;
+    mv  g6, g4;                     // m
+    jmp.lo qk_t;                    // the L-SIG
+    ld  g7, S(WS_KAP);              // E_T - d
+    ld  g3, S(WS_SP);               // (the dot product keeps g3)
+    jsr dotw;
+    mv  a1, WK(O_VB);
+    mv  g1, 2;
+    ld  g0, S(WS_DRES);             // S (F32; f2fix's first read is 4 ops later)
+    jsr f2fix;
+    mv  g1, g3;
+    rsub g1, 40;                    // k = 16 + K_PIL - sp
+    mpy g0, 26981;                  // QAM_AMP_K = round(K 2^14)
+    sl  g1, g6, 1;                  // 2 m
+    add g1, g1, g6;                 // 3 m
+    ld  g3, S(WS_NBPSC);            // (three ops between the mpy and its read)
+    sr  g0, g0, 14;                 // d
+    sub.ucc g4, g1, g0;             // 3 m - d
+    sr  g4, g4, 1;                  // t = (3 m - d) / 2
+    mv.le g4, g6;                   // t = m if 3 m - d <= 0: no pilots
+qk_t:                               // g4 = t, g7 = E_T - d
+    ld  g3, S(WS_NBPSC);
+#ifdef WFE_QAM_NEG
+    mv  g5, 6292;                   // negative control of the QAM path (tests: must FAIL): C / 4
+    mv  g2, 6140;
+#else
+    mv  g5, 25170;
+    mv  g2, 24563;
+#endif
+    rsub g7, 152;                   // 152 - (E_T - d)
+    cmp g3, 6;
+    nop;
+    mv.eq g5, g2;                   // 64-QAM
+    mpy g4, g4, g5;
+    nop;                            // (three ops in between)
+    nop;
+    nop;
+    sr  g4, g4, 18;                 // x
+    fix2float g4, g4;               // x 2^-15
+    floatsptofloathp g5, g4;
+    sr  g4, g4, 23;                 // E
+    sub g7, g7, g4;
+    add g5, 1024;                   // kappa = 2 (x 2^-15) as F16
+    sl  g7, g7, 27;
+    sr  g7, g7, 1;                  // G = 2^((152 - E - E_T) - 15) as F16, at bits 31..16
+    mv  g0, 1;                      // (the HT caller's g0: its vMultiSclr's line count)
+    or  g5, g5, g7;     rts;
+    st  S(WS_KAP), g5;
+    mv  a0, WK(O_OB);               // (the HT caller's a0: the dot product clobbered it)
+#else
+    nop;
+    ld  g3, S(WS_NBPSC);
+    ld  g7, S(WS_KAP);              // E_T - d
+#ifdef WFE_QAM_NEG
+    mv  g5, 6292;                   // negative control of the QAM path (tests: must FAIL): C / 4
+    mv  g2, 6140;
+#else
+    mv  g5, 25170;
+    mv  g2, 24563;
+#endif
+    mv  g6, 152;
+    cmp g3, 6;
+    sub g6, g6, g7;
+    mv.eq g5, g2;                   // 64-QAM
+    mpy g4, g4, g5;
+    nop;
+    nop;
+    nop;
+    sr  g4, g4, 18;                 // x
+    fix2float g4, g4;               // x 2^-15
+    floatsptofloathp g5, g4;
+    sr  g4, g4, 23;                 // E
+    sub g6, g6, g4;
+    add g5, 1024;                   // kappa = 2 (x 2^-15) as F16
+    sl  g6, g6, 27;
+    sr  g6, g6, 1;                  // G = 2^((152 - E - E_T) - 15) as F16, at bits 31..16
+    or  g5, g5, g6;     rts;
+    st  S(WS_KAP), g5;
+    nop;
+#endif
+#endif
+    .size _wfe_push, . - _wfe_push
+#endif // WFE_CTL_ASM
+
+#if WFE_IG
+// =============================================================================================
+// IPPU programs of the carrier gather (include/wfe_layout.h WFE_IG; the twins of wfe_gather in src/wfe_au.sx).
+// Legacy (32-bit) addressing: every pointer is a word address in its bank; one DMEM line = 32 words.
+// Arguments (IPPUARGBASEADDR -> the argument block in wfe_ipb): +0 o = O (64 F16 words, bit-reversed FFT
+// order, VCPU DMEM, line aligned), +1 B = wfe_ipb (IPPU DMEM, line aligned). Q = o - 64 words (VCPU DMEM).
+//   _wfe_ig1 (BPSK)  q16[j] = o16[hw[j]] for j < 48, q16[48..64) = 0   (one line)
+//   _wfe_ig2 (QPSK)  q32[j] = o32[w[j]]  for j < 48, q32[48..64) = 0   (two lines)
+// Method (the staged rxg programs of kernels/wifi_tx_fecu/ippu, hardened): O is copied into the block's
+// staging lines S by 2 line loads from VCPU DMEM + 2 line stores into IPPU DMEM; the index line goes to R1;
+// the 48 vindirect loads (e16 / e32) then read IPPU DMEM only (on silicon, vindirect from VCPU DMEM returned
+// a wrong element about once in 30-50 jobs; from IPPU DMEM 150 of 150 were exact: docs/FECU_TX.md 8);
+// R0 is cleared first, so the tail is zero; line stores of R0 into Q. Hardening: at least three
+// instructions between a line load and any change of r_wr_ptr / r_rd_ptr or a use of the loaded register
+// (a load latches at the pointer value of its latch cycle, ~3-4 cycles after issue: kernels/wifi_tx_fecu/
+// ippu/IPPU.md, ISS behaviour 2).
+// =============================================================================================
+    .ippu
+    .section    .itext
+    .global     _wfe_ig1
+    .type       _wfe_ig1, %function
+_wfe_ig1:
+    ld      as0, +0;                        // o
+    ld      as1, +1;                        // B
+    ld      as2, +3;                        // the index line (legacy: hw, block word 64; HT: the frame's line)
+    ld      as3, +4;                        // carriers - 1 (47; an HT DATA symbol: 51)
+    mv      mem_elem_rd_ptr, 0;
+    mv      mem_elem_wr_ptr, 0;
+    mv      m0, 32;                         // one line in words
+    mv      r_wr_ptr, 0;
+    mv      a0, as0;
+    nop;
+    ld.vcpu [a0]+m0, 0, normal, 0, normal;  // R0 = o[0..32)
+    mv      a1, as1;
+    nop;
+    nop;
+    nop;
+    mv      r_wr_ptr, 256;                  // R1 (nibble 256 of R1:R0)
+    ld.vcpu [a0]+0, 0, normal, 0, normal;   // R1 = o[32..64)
+    mv      r_rd_ptr, 0;
+    nop;
+    nop;
+    nop;
+    st.ippu [a1]+m0, 0, normal, 0, normal;  // S[0..32) = R0
+    mv      r_rd_ptr, 256;
+    st.ippu [a1]+m0, 0, normal, 0, normal;  // S[32..64) = R1
+    nop;
+    nop;
+    mv      a1, as2;                        // the index line
+    nop;
+    ld.ippu [a1]+0, 0, normal, 0, normal;   // R1 = hw[] (clears vindx_ptr)
+    mv      a1, as1;                        // S
+    clr     r0;
+    nop;
+    nop;
+    set.loop 0, as3;
+    mv      r_wr_ptr, 0;
+    ld.ippu [a1]+0, 0, vindirect, +4, e16;  loop_begin 0;  loop_end 0;
+    mv      a0, as0;
+    add     a0, -64;                        // q = o - 64 words
+    mv      r_rd_ptr, 0;
+    nop;
+    nop;
+    st.vcpu [a0]+0, 0, normal, 0, normal;   // q line: 48 real halves + 16 zero half-words
+    nop;
+    nop;
+    done;
+    nop;
+    nop;
+    .size   _wfe_ig1, . - _wfe_ig1
+
+    .global     _wfe_ig2
+    .type       _wfe_ig2, %function
+_wfe_ig2:
+    ld      as0, +0;
+    ld      as1, +1;
+    ld      as2, +3;                        // the index line (its word offsets: one line on)
+    ld      as3, +5;                        // carriers - 33 (15; HT: 19)
+    mv      mem_elem_rd_ptr, 0;
+    mv      mem_elem_wr_ptr, 0;
+    mv      m0, 32;
+    mv      r_wr_ptr, 0;
+    mv      a0, as0;
+    nop;
+    ld.vcpu [a0]+m0, 0, normal, 0, normal;
+    mv      a1, as1;
+    nop;
+    nop;
+    nop;
+    mv      r_wr_ptr, 256;
+    ld.vcpu [a0]+0, 0, normal, 0, normal;
+    mv      r_rd_ptr, 0;
+    nop;
+    nop;
+    nop;
+    st.ippu [a1]+m0, 0, normal, 0, normal;
+    mv      r_rd_ptr, 256;
+    st.ippu [a1]+m0, 0, normal, 0, normal;
+    nop;
+    nop;
+    mv      a1, as2;
+    add     a1, 32;                         // -> the w line
+    nop;
+    ld.ippu [a1]+0, 0, normal, 0, normal;   // R1 = w[]
+    mv      a1, as1;
+    clr     r0;
+    nop;
+    nop;
+    set.loop 0, 32;
+    mv      r_wr_ptr, 0;
+    ld.ippu [a1]+0, 0, vindirect, +8, e32;  loop_begin 0;  loop_end 0;
+    mv      a0, as0;
+    add     a0, -64;
+    mv      r_rd_ptr, 0;
+    nop;
+    nop;
+    st.vcpu [a0]+m0, 0, normal, 0, normal;  // q[0..32)
+    nop;
+    nop;
+    clr     r0;
+    set.loop 0, as3;
+    mv      r_wr_ptr, 0;
+    ld.ippu [a1]+0, 0, vindirect, +8, e32;  loop_begin 0;  loop_end 0;
+    nop;
+    nop;
+    nop;
+    nop;
+    st.vcpu [a0]+0, 0, normal, 0, normal;   // q[32..64): 16 (HT: 20) carriers + zero words
+    nop;
+    nop;
+    done;
+    nop;
+    nop;
+    .size   _wfe_ig2, . - _wfe_ig2
+
+#if WFE_QAM
+// ---- 16-QAM (docs/OFDM_RATES_PLAN.md section 7) -----------------------------------------------------------------
+// _wfe_igt: _wfe_ig1 with the output address as argument +2: the threshold line Tu = the 48 data carriers' real
+//   parts of R2 = vmult(hh, W) (LTF unit), q16[j] = o16[hw[j]], j < 48, + 16 zero half-words, one line at +2.
+    .global     _wfe_igt
+    .type       _wfe_igt, %function
+_wfe_igt:
+    ld      as0, +0;                        // o (R2, two lines)
+    ld      as1, +1;                        // B
+    ld      as2, +2;                        // Tu
+    ld      as3, +4;                        // carriers - 1 (47; the HT-LTF: 51)
+    mv      mem_elem_rd_ptr, 0;
+    mv      mem_elem_wr_ptr, 0;
+    mv      m0, 32;
+    mv      r_wr_ptr, 0;
+    mv      a0, as0;
+    nop;
+    ld.vcpu [a0]+m0, 0, normal, 0, normal;
+    mv      a1, as1;
+    nop;
+    nop;
+    nop;
+    mv      r_wr_ptr, 256;
+    ld.vcpu [a0]+0, 0, normal, 0, normal;
+    ld      as0, +3;                        // (o is read: as0 = the index line from here on)
+    mv      r_rd_ptr, 0;
+    nop;
+    nop;
+    nop;
+    st.ippu [a1]+m0, 0, normal, 0, normal;
+    mv      r_rd_ptr, 256;
+    st.ippu [a1]+m0, 0, normal, 0, normal;
+    nop;
+    nop;
+    mv      a1, as0;                        // the index line
+    nop;
+    ld.ippu [a1]+0, 0, normal, 0, normal;   // R1 = hw[]
+    mv      a1, as1;
+    clr     r0;
+    nop;
+    nop;
+    set.loop 0, as3;
+    mv      r_wr_ptr, 0;
+    ld.ippu [a1]+0, 0, vindirect, +4, e16;  loop_begin 0;  loop_end 0;
+    mv      a0, as2;
+    nop;
+    mv      r_rd_ptr, 0;
+    nop;
+    nop;
+    st.vcpu [a0]+0, 0, normal, 0, normal;   // Tu
+    nop;
+    nop;
+    done;
+    nop;
+    nop;
+    .size   _wfe_igt, . - _wfe_igt
+
+#if WFE_QAM64
+// ---- 64-QAM (docs/OFDM_RATES_PLAN.md section 8) ------------------------------------------------------------------
+// _wfe_il6: the 64-QAM LLR bytes in 802.11 order (qr, br, cr, qi, bi, ci per carrier) out of the two packed products of
+//   wfe_qam (src/wfe_au.sx): P = (qr, br, qi, bi) per carrier in the three half lines at o - 192 words (WORK[0]) and
+//   P' = (br, cr, bi, ci) at o - 96 words; the result (72 words) goes to o - 192 words, where the decoder's FECU reads it.
+//   Arguments: the gathers' (+0 o, +1 B). A P line (two groups of 16 carriers) and its P' line (96 words on) are staged
+//   into S (the block's first two lines: vindirect from IPPU DMEM only); per group 64 vindirect loads with the index line
+//   at block word WFE_IG_I6 / 2 (per carrier: e16 (qr, br) = P half 0, e8 cr = P' byte 1, e8 qi = P byte 2, e16
+//   (bi, ci) = P' half 1; base S or S + 16 words) build 96 bytes in R0, 24 e32 stores put them out. Carriers 32..47
+//   first (their output, words 48..71, overwrites only the unused high half of P line 1 and the consumed B lines), then
+//   0..15 and 16..31 from the staged P line 0 / P' line 0. Hardening as the gathers (>= 3 instructions between a line
+//   load and a pointer change or a use of its register).
+#if WFE_HT
+// _wfe_il6h (WFE_HT, an HT 64-QAM symbol: 52 carriers): first carriers 48..51 -- from the high halves of P line 1 and
+//   P' line 1 (wfe_qam's fourth output line in each pass), base S + 16 words as for carriers 16..31 -- into their 24
+//   output bytes, words 72..77 at o - 120 (nothing below reads or writes them), then falls into _wfe_il6.
+    .global     _wfe_il6h
+    .type       _wfe_il6h, %function
+_wfe_il6h:
+    ld      as0, +0;                        // o
+    ld      as1, +1;                        // B (S)
+    mv      mem_elem_rd_ptr, 0;
+    mv      mem_elem_wr_ptr, 0;
+    mv      m1, 32;                         // one line
+    mv      r_wr_ptr, 0;
+    nop;
+    mv      a0, as0;
+    add     a0, -96;
+    add     a0, -64;                        // P line 1 = o - 160
+    ld.vcpu [a0]+0, 0, normal, 0, normal;   // R0 = P line 1
+    mv      a0, as0;
+    add     a0, -64;                        // P' line 1 = o - 64
+    mv      a1, as1;
+    mv      r_wr_ptr, 256;
+    ld.vcpu [a0]+0, 0, normal, 0, normal;   // R1 = P' line 1
+    mv      r_rd_ptr, 0;
+    nop;
+    nop;
+    nop;
+    st.ippu [a1]+m1, 0, normal, 0, normal;  // S0 = P line 1
+    mv      r_rd_ptr, 256;
+    st.ippu [a1]+m1, 0, normal, 0, normal;  // S1 = P' line 1
+    add     a1, 64;                         // -> the index line (block word 128 = WFE_IG_I6 / 2)
+    nop;
+    ld.ippu [a1]+0, 0, normal, 0, normal;   // R1 = the index line (clears vindx_ptr; r_wr_ptr is 256)
+    mv      a1, as1;
+    add     a1, 16;                         // carriers 48..51: base S + 16 words (the high halves)
+    mv      a0, as0;
+    mv      r_wr_ptr, 0;
+    set.loop 0, 4;
+    add     a0, -120;                       // their output: o - 192 + 72
+    ld.ippu [a1]+0, 0, vindirect, +4, e16;  loop_begin 0;     // (qr, br)
+    ld.ippu [a1]+0, 0, vindirect, +2, e8;                     // cr
+    ld.ippu [a1]+0, 0, vindirect, +2, e8;                     // qi
+    ld.ippu [a1]+0, 0, vindirect, +4, e16;  loop_end 0;       // (bi, ci)
+    nop;
+    nop;
+    nop;
+    mv      r_rd_ptr, 0;
+    set.loop 0, 6;
+    nop;
+    st.vcpu [a0]+1, 0, normal, +8, e32;     loop_begin 0;  loop_end 0;
+    .size   _wfe_il6h, . - _wfe_il6h        // (falls through into _wfe_il6)
+#endif
+    .global     _wfe_il6
+    .type       _wfe_il6, %function
+_wfe_il6:
+    ld      as0, +0;                        // o
+    ld      as1, +1;                        // B (S)
+    mv      mem_elem_rd_ptr, 0;
+    mv      mem_elem_wr_ptr, 0;
+    mv      m0, 96;                         // a P line -> its P' line (words)
+    mv      m1, 32;                         // one line
+    mv      a0, as0;
+    mv      r_wr_ptr, 0;
+    add     a0, -96;
+    add     a0, -64;                        // P line 1 = o - 160 (carriers 32..47 in its low half)
+    ld.vcpu [a0]+0, 0, normal, 0, normal;   // R0 = P line 1
+    add     a0, -32;
+    mv      as3, a0;                        // P line 0 = o - 192 (staged for carriers 0..31 below)
+    mv      a0, as0;
+    mv      r_wr_ptr, 256;
+    add     a0, -64;                        // P' line 1 = o - 64
+    mv      a1, as1;
+    ld.vcpu [a0]+0, 0, normal, 0, normal;   // R1 = P' line 1
+    mv      r_rd_ptr, 0;
+    nop;
+    nop;
+    nop;
+    st.ippu [a1]+m1, 0, normal, 0, normal;  // S0 = P line 1
+    mv      r_rd_ptr, 256;
+    st.ippu [a1]+m1, 0, normal, 0, normal;  // S1 = P' line 1
+    add     a1, 64;                         // -> the index line (block word 128 = WFE_IG_I6 / 2)
+    mv      a0, as3;
+    ld.ippu [a1]+0, 0, normal, 0, normal;   // R1 = the index line (clears vindx_ptr; r_wr_ptr is 256)
+    add     a0, 48;                         // carriers 32..47 out at o - 144
+    mv      a1, as1;
+    nop;
+    mv      r_wr_ptr, 0;
+    set.loop 0, 16;
+    nop;
+    ld.ippu [a1]+0, 0, vindirect, +4, e16;  loop_begin 0;     // (qr, br)   carriers 32..47 (base S)
+    ld.ippu [a1]+0, 0, vindirect, +2, e8;                     // cr
+    ld.ippu [a1]+0, 0, vindirect, +2, e8;                     // qi
+    ld.ippu [a1]+0, 0, vindirect, +4, e16;  loop_end 0;       // (bi, ci)
+    nop;
+    nop;
+    nop;
+    mv      r_rd_ptr, 0;
+    set.loop 0, 24;
+    nop;
+    st.vcpu [a0]+1, 0, normal, +8, e32;     loop_begin 0;  loop_end 0;
+    mv      a0, as3;                        // P line 0
+    mv      r_wr_ptr, 0;
+    nop;
+    ld.vcpu [a0]+m0, 0, normal, 0, normal;  // R0 = P line 0
+    mv      a1, as1;
+    nop;
+    nop;
+    nop;
+    mv      r_wr_ptr, 256;
+    ld.vcpu [a0]+0, 0, normal, 0, normal;   // R1 = P' line 0
+    mv      r_rd_ptr, 0;
+    nop;
+    nop;
+    nop;
+    st.ippu [a1]+m1, 0, normal, 0, normal;  // S0 = P line 0
+    mv      r_rd_ptr, 256;
+    st.ippu [a1]+m1, 0, normal, 0, normal;  // S1 = P' line 0
+    add     a1, 64;
+    nop;
+    ld.ippu [a1]+0, 0, normal, 0, normal;   // R1 = the index line
+    mv      a1, as1;
+    mv      a0, as3;
+    nop;
+    mv      r_wr_ptr, 0;
+    set.loop 0, 16;
+    nop;
+    ld.ippu [a1]+0, 0, vindirect, +4, e16;  loop_begin 0;     // carriers 0..15 (base S)
+    ld.ippu [a1]+0, 0, vindirect, +2, e8;
+    ld.ippu [a1]+0, 0, vindirect, +2, e8;
+    ld.ippu [a1]+0, 0, vindirect, +4, e16;  loop_end 0;
+    add     a1, 16;                         // carriers 16..31: base S + 16 words (the high halves)
+    mv      vindx_ptr, 0;
+    nop;
+    mv      r_rd_ptr, 0;
+    st.vcpu [a0]+m1, 0, normal, 0, normal;  // the whole line o - 192: carriers 0..15 (words 24..31: overwritten next)
+    mv      r_wr_ptr, 0;
+    set.loop 0, 16;
+    nop;
+    ld.ippu [a1]+0, 0, vindirect, +4, e16;  loop_begin 0;     // carriers 16..31
+    ld.ippu [a1]+0, 0, vindirect, +2, e8;
+    ld.ippu [a1]+0, 0, vindirect, +2, e8;
+    ld.ippu [a1]+0, 0, vindirect, +4, e16;  loop_end 0;
+    mv      a0, as3;
+    add     a0, 24;                         // their output: o - 168
+    nop;
+    mv      r_rd_ptr, 0;
+    set.loop 0, 24;
+    nop;
+    st.vcpu [a0]+1, 0, normal, +8, e32;     loop_begin 0;  loop_end 0;
+    done;
+    nop;
+    nop;
+    .size   _wfe_il6, . - _wfe_il6
+#endif // WFE_QAM64
+
+#endif // WFE_QAM
+    .vcpu
+#endif // WFE_IG

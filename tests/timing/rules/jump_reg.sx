@@ -1,0 +1,55 @@
+// Rule tests for T17-jump-reg (docs/RULES.md): `jsr gX` / `jmp gX` read gX one bundle early.
+// Each `// expect RULE` after an instruction marks a line the checker must report with RULE; no other T17/T18 report
+// may appear. 🧪 ISS 2026-12-21: mv/add -> jump needs d >= 2, ld/mpy d >= 5, div d >= 8; a
+// write in the jump's delay slot 1 or 2 does not change the target.
+    .section .text
+    .global _t
+_t:
+    div g3, g4, g5;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    jsr g3;                 // expect T17-jump-reg
+    nop;
+    nop;
+    div g3, g4, g5;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    jsr g3;
+    nop;
+    nop;
+    add g6, g4, g5;
+    jmp g6;                 // expect T17-jump-reg
+    nop;
+    nop;
+    add g6, g4, g5;
+    nop;
+    jmp g6;
+    mv g6, g4;
+    mv g6, g5;
+    mpy g7, g1, g2;
+    nop;
+    nop;
+    nop;
+    jsr g7;                 // expect T17-jump-reg
+    nop;
+    nop;
+    mpy g7, g1, g2;
+    nop;
+    nop;
+    nop;
+    nop;
+    jsr g7;
+    nop;
+    nop;
+    rts;
+    nop;
+    nop;

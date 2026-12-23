@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// wsta_ldimg.sx -- the station core's part of the initial DMEM image (include/wsta_ldimg.h, docs/LDIMG.md): what
+// wsta_init (src/wsta_asm.sx, or src/wsta.c for the C reference) writes itself. The modules describe their own init
+// next to the code it replaces (kernels/wifi_mac wmac.sx, wifi_rx wifi_rx_glue.sx, wifi_fe wfe_ctl.sx, wifi_tx wtx.sx);
+// the pump describes its RX input words (firmware/wifi_sta/src/wifi_sta_pump.sx, item A4). Absolute symbols only:
+// this object has no code and no data. Linked into every build with -DWSTA_LDDESC=1 (implied by -DWSTA_LDIMG=1).
+//
+// Not in the image: W_T80_0 and W_LEAD (the platform's clock tie and TX lead: the pump's rx_restart writes them at RX
+// on, the ISS harness sta_iss.c after the load), the FECU's two clear bits (register writes: rx_restart).
+#include "wifi_rx_glue.h"
+#include "wmac_layout.h"
+#include "wsta_layout.h"
+#undef FR_STATUS                       // (wifi_dec_fint.h's FECU register; wds_layout.h's frame word below; neither is used here)
+#include "wds_layout.h"
+#include "wsta_ldimg.h"
+#ifndef WSTA_C
+#define WSTA_C 0
+#endif
+#if WSTA_PHY_B
+#error "WSTA_LDDESC / WSTA_LDIMG: the b/g station only (the 802.11b image keeps its init code)"
+#endif
+#if WSTA_LDDESC
+    LDI sta1, Z, _wsta, 0, W_WORDS                  // the core's state (W_NW, W_RING_BASE, W_DSSS_BASE, W_OWN ... = 0)
+    LDI sta2, K, _wsta, 2 * W_CFG_CNT, 15           // the first segment asks for the host config (WSTA_CFG_EVERY - 1)
+    LDI sta3, Z, _wsta_sb, 0, SB_WORDS              // the status block
+#if WSTA_M4TX
+    LDI sta4, Z, _wmac_cfg, 0, WMAC_CFG_WORDS + 32  // IFS 0: TX disarmed until the host config lands; TX command SEQ 0
+#else
+    LDI sta4, Z, _wmac_cfg, 0, WMAC_CFG_WORDS       // IFS 0: TX disarmed until the host config lands
+#endif
+    LDI sta5, K, _wsta_drec, 2 * 3, 0x1000          // WSTA_DREC_MARK = WSTA_DSSS_REC
+    LDI sta6, K, _wifi_rx_cnt, 2 * C_DEC_FLAGS, WX_DEC_FLAGS   // wifi_rx_init's argument
+#if !WSTA_C
+    LDI sta9, R, _wsta, 2 * W_T80_0, 0              // (the assembly wsta_init's g5, g6: the pump's clock tie and TX lead;
+    LDI sta10, R, _wsta, 2 * W_LEAD, 0              //  -DWSTA_LDIMG=1: rx_restart writes them at RX on)
+#endif
+#if WSTA_C
+// the C reference (src/wsta.c): the MAC's action pointer (C) and the core's copy of it; dsss_restart(0) -> wds_init
+// with its arguments (no link-time constants in the C build)
+    LDI sta7, H, _wmac_s, 2 * WMAC_S_AP, 0
+    LDR sta7, _wmac_act, 0
+    LDI sta8, H, _wsta, 2 * W_RP, 0
+    LDR sta8, _wmac_act, 0
+    LDI ds1, H, _wds_S, S_RING, 0                   // (wds_init: mvB of a C pointer = its half-word address)
+    LDR ds1, _wfe_RING, 0
+    LDI ds2, H, _wds_S, S_PSDU, 0
+    LDR ds2, _wsta_dpsdu, 0
+    LDI ds3, K, _wds_S, S_PMAX, WSTA_RXMAX
+    LDI ds4, K, _wds_S, S_SDUMP, 0
+    LDI ds5, K, _wds_S, S_ST, 0
+    LDI ds6, K, _wds_S, S_PH, 0
+    LDI ds7, K, _wds_S, S_D, 0
+    LDI ds8, K, _wds_FR, FR_SEQ, 0
+    LDI ds9, K, _wds_DET, DET_SEQ, 0
+#ifdef WDS_GATE_FIX
+    LDI ds10, K, _wds_S, S_GATE, 0
+#endif
+#elif defined(WDS_RING_ADDR)
+// dsss_restart's inline DSSS init (ring, PSDU buffer and limit are link-time constants)
+    LDI ds4, K, _wds_S, S_SDUMP, 0
+    LDI ds5, K, _wds_S, S_ST, 0
+    LDI ds6, K, _wds_S, S_PH, 0
+    LDI ds7, K, _wds_S, S_D, 0
+    LDI ds8, K, _wds_FR, WD_FR_SEQ, 0
+#ifdef WDS_GATE_FIX
+    LDI ds10, K, _wds_S, S_GATE, 0
+#endif
+#else
+#error "WSTA_LDDESC: the assembly core is described with the DSSS link-time constants (-DWDS_RING_ADDR) only"
+#endif
+#endif

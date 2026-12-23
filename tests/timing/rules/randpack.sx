@@ -1,0 +1,72 @@
+// Rule tests for the shapes the random packer test found (docs/RULES.md, tests/pack/rand_pack.py).
+    .section .text
+    .global _t
+_t:
+    clr.VRA;
+    set.prec single, single, single, single, single;
+    set.Smode S0straight, S1straight, S2straight;
+    set.VRAincr rV, 64;
+    set.VRAptr rV, 0;
+    nop;
+// T5-wr-prec: the second wr is 14 bundles after the rd, 11 after the set.prec
+    rd S0; rd S1; rd S2;
+    nop;
+    rmad;
+    set.prec single, single, single, single, half_fixed;
+    nop;
+    nop;
+    wr.straight;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    wr.straight;                            // expect T5-wr-prec:warning
+// T16-nco-s1: nco after the rd S1, then a new rd S1
+    rd S0; rd S1; rd S2;
+    nco;
+    nop;
+    rmad;                                   // expect T16-nco-s1:warning
+    rmad.sau;
+    rd S1;
+    nop;
+    rmad;
+// T17-mv-lost: value 256..383 and source g6, g7, a10, a11
+    set.VRAptr rS0, 320; mv g5, g6;         // expect T17-mv-lost:error
+    set.VRAincr rS1, 256; mv a2, a11;       // expect T17-mv-lost:error
+    set.VRAptr rS0, 320; mv g5, g4;
+    set.VRAptr rS0, 384; mv g5, g6;
+// T17-sth-au
+    sth [a2+8], g1; mads;                   // expect T17-sth-au:error
+    ldh.s g3, [a2+8]; mads;                 // expect T17-ldhs-mads:error
+    ldh g3, [a2+8]; mads;                   // clean: only ldh.s
+    sth [a2+8], g1; cmad;
+// T17-ld-rvstep: exactly 3 bundles after the scalar load
+    ld g6, [a2+0];
+    nop;
+    nop;
+    fill.w [rV], g1; ld.normal R7;          // expect T17-ld-rvstep:error
+    ld g6, [a2+0];
+    nop;
+    nop;
+    nop;
+    fill.w [rV], g1; ld.normal R7;
+    fill.w [rV], g2;
+    ldh g6, [a2+0];
+    nop;
+    nop;
+    mv.w [rV], g1; clr R7;                  // expect T17-ld-rvstep:error
+    fill.w [rV], g2;
+// T3-scalar-ld-data: the scalar load's line replaces the data of the vector load, from 3 on
+    ld.laddr [a0]+0;
+    nop;
+    nop;
+    ld g6, [a2+0];
+    nop;
+    ld.normal R7;
+    ld.normal R6;                           // expect T3-scalar-ld-data:warning
+    rts;
+    nop;
+    nop;

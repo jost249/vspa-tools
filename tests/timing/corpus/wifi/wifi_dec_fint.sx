@@ -1,0 +1,1439 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// =============================================================================
+// wifi_dec_fint.sx -- the decoder of the receiver image (-DWIFI_DEC_FECU_INT=1: one FECU command
+// per OFDM symbol with the FECU's de-interleaver and descrambler, stream mode only) in hand
+// assembly (VSPA2 scalar code). The C reference is the WIFI_DEC_FECU_INT part of src/wifi_dec.c,
+// built instead with -DWIFI_DEC_FINT_C; both implement include/wifi_dec.h for this mode:
+//   wifi_dec_init, wifi_dec_fecu_bcc, wifi_dec_lsig, wifi_dec_nsym, wifi_dec_crc_tail,
+//   wifi_dec_frame_begin, wifi_dec_push_symbol, wifi_dec_frame_end
+// The steady-state PSDU / CRC loop stays wifi_dec_post_crc (src/wifi_dec_asm.sx). Struct offsets,
+// FECU register numbers and constants: src/wifi_dec_fint.h (checked against the C headers in
+// wifi_dec.c). Size rules and latencies as in kernels/wifi_fe/src/wfe_ctl.sx.
+// Internal routines keep the frame pointer in a3 (wifi_dec_post_crc uses a0..a2, g0..g7 only).
+// Squeeze (2026-11-23): one FECU programming routine (fprog) for L-SIG, DATA and the recovery command;
+// delay slots filled, callers load a callee's first operands in their jsr slots (fw_lp, take_chunk,
+// post_run2, pcrc), take_chunk falls into post_run, the CRC tail of the frame end is inline
+// (wifi_dec_crc_tail and wifi_dec_nsym stay for the C callers; the image links neither).
+// =============================================================================
+#include "wifi_dec_fint.h"
+// WIFI_DEC_TRUSTED (the station image, docs/HT_PRAM_PLAN.md item 1): the caller (kernels/wifi_rx wfe_sig_hook) has
+// validated what frame_begin would check (a legal RATE: wifi_dec_lsig; the stream flag) and skips a LENGTH over
+// FD_MAX_PSDU itself: frame_begin computes no status, push_symbol has no E_NSYM path.
+// WFE_HT (802.11n stage 1a, docs/W19_HT1A.md): rows 0..7 of WIFI_DEC_FB are HT MCS 0..7 (20 MHz, one stream, the HT
+// interleaver: FECU channel type 1); for such a row the caller passes N_DBPS in g0; one PUNC mask 0x267 for every
+// rate (its low 2 / 4 / 6 / 10 bits are the 1/2, 2/3, 3/4, 5/6 patterns); the chunk buffers take 260 bits per command.
+#ifndef WIFI_DEC_TRUSTED
+#define WIFI_DEC_TRUSTED 0
+#endif
+#ifndef WFE_HT
+#define WFE_HT 0
+#endif
+// WIFI_DEC_INPLACE (the station's HT build, docs/HT_PROBES.md 1, docs/W19_HT1A.md): the FECU writes the decoded stream in
+// place (FECU_DMEM_DST: base + (E >> 4), num_repeat_write_bits = E & 15, proven on silicon): the SERVICE half-word lands
+// at wifi_dec_out - 1 half-word, the PSDU word-aligned at wifi_dec_out (the ring mapping as before), a write past the
+// ring's end in the guard words is copied back to word 64; no chunk buffers, no lay-down; the CRC-32 runs over the
+// FCS too and is checked against the residue 0xDEBB20E3 (RS_CRC = the register, RS_FCSRX = the residue). The buffer is
+// defined here (below): one line in front for the SERVICE half-word, 24 guard words behind the 128-word ring.
+#ifndef WIFI_DEC_INPLACE
+#define WIFI_DEC_INPLACE 0
+#endif
+#if WIFI_DEC_INPLACE && !(WIFI_DEC_TRUSTED && FD_RING && WIFI_DEC_LAY_HWL && defined(WIFI_DEC_CRC_NIBBLE))
+#error "WIFI_DEC_INPLACE is the trusted 64-QAM ring decoder's (nibble CRC)"
+#endif
+#if WIFI_HT_AMPDU && !WIFI_DEC_INPLACE
+#error "WIFI_HT_AMPDU (HT stage 2) is the in-place HT decoder's"
+#endif
+#if WFE_HT && !WIFI_DEC_TRUSTED
+#error "WFE_HT needs WIFI_DEC_TRUSTED (the HT rows have no status logic)"
+#endif
+#ifdef STA_TAPS
+#include "sta_atap.h"           // ATB / ATE: the ISS diagnosis taps (firmware/wifi_sta/iss/taps.h)
+#else
+    .macro ATB k
+    .endm
+    .macro ATE k
+    .endm
+#endif
+#if WIFI_DEC_FINT_ASM
+
+    .section .text
+
+// ---- fwait: bounded wait for FECU idle -> g0 = 1 on time-out, else 0. Clobbers g0..g2.
+//   fw_lp: the same with g2 = FD_SPINS set by the caller (in a jsr slot).
+    .type fwait, @function
+fwait:
+    mvD g2, FD_SPINS;
+fw_lp:
+    mvip g1, FR_STATUS, FM_BUSY;    // FECU_STATUS is a SLOW IP register (0x100..0x3FF): g1 is valid 2 packets later
+    cmp g2, 0;                      // (silicon only: the ISS delivers it after 1; with the read directly before the
+    cmp.ne g1, 0;                   // compare, frame_end saw its caller's stale g1 = 0 and reported a time-out while the
+                                    // last command still ran: every OFDM frame E_FECU on air, docs/W7_BG_SILICON.md)
+                                    // spins left: still busy?  (the flags of cmp g2, 0)
+    sub g2, 1;
+    jmp.ne fw_lp;                   // busy and spins left
+    nop;
+    nop;
+    rts;
+    sr  g0, g1, 1;                  // still busy (FM_BUSY = 2): timed out
+    nop;
+    .size fwait, . - fwait
+
+// ---- fprog: FECU registers of one stream: g0 = CONFIG value, g1 = BYPASS, g6 = n (info bits per command),
+// g3 = coded bits per command (SIZES = g3 << 16 | n; RDCNT = g3: the silicon rule DMEM_READ_COUNT = SIZES.cbps),
+// g7 = BCC_CONFIG (the puncturing period 2 / 4 / 6), g5 = DST. BCC_PUNC_MASK is 0x27 for every rate: its low 2, 4, 6
+// bits (the valid ones, BCC_CONFIG) are the 802.11 1/2 (11), 2/3 (0111) and 3/4 (100111) patterns, LSB = A0.
+// fprog12: rate 1/2 (g3 = 2n, period 2). SRC and CTRL are the caller's. Returns g0 = 0. Clobbers g0, g2, g4
+// (fprog12 also g3, g7).
+    .type fprog12, @function
+fprog12:
+    sl  g3, g6, 1;
+    mv  g7, 2;
+fprog:
+    mv  g2, 0;
+#if WFE_HT
+    mv  g4, 0x267;                  // (+ the 5/6 pattern, period 10)
+#else
+    mv  g4, 0x27;
+#endif
+    mvip FR_CONFIG, g0;
+    mvip FR_BYPASS, g1;
+    sl  g0, g3, 16;
+    mvip FR_NUM_PAD, g2;
+    mvip FR_PUNC, g4;
+    mvip FR_BCC_CONFIG, g7;
+    mvip FR_SC_CONFIG, g2;
+    or  g0, g0, g6;
+    mvip FR_SIZES, g0;
+    mvip FR_DST, g5;
+    rts;
+    mvip FR_RDCNT, g3;
+    sub g0, g0, g0;
+    .size fprog12, . - fprog12
+
+// ---------------------------------------------------------------------------------------------
+// void wifi_dec_init(void)
+    .global _wifi_dec_init
+    .type _wifi_dec_init, @function
+_wifi_dec_init:                     // the vendor's fecu_p2p_init() / fecuInit(), inline: clear pending, clear start error
+    mv  g0, FM_CLR_PEND;
+    mv  g1, FM_START_ERR;
+    rts;
+    mvip FR_CONFIG, g0, g0;
+    mvip FR_STATUS, g1, g1;
+    .size _wifi_dec_init, . - _wifi_dec_init
+
+// uint32_t wifi_dec_fecu_bcc(uint32_t src /* g0 */, uint32_t dst /* g1 */, uint32_t n /* g2 */,
+//                            uint32_t bypass /* g3 */): one terminated block, 1 on time-out
+    .global _wifi_dec_fecu_bcc
+    .type _wifi_dec_fecu_bcc, @function
+_wifi_dec_fecu_bcc:
+#if WFE_HT
+    mv  g4, FD_CTRL_SINGLE;
+// _wifi_dec_fecu_bccx: the same with CTRL = g4: the HT-SIG's first command (QUEUE | FIRST | 2LAST) of its stream
+    .global _wifi_dec_fecu_bccx
+_wifi_dec_fecu_bccx:
+    mv  a2, g4;
+#endif
+    mv  a1, g0;                     // src
+    mv  g5, g1;
+    mv  g6, g2;
+    sub g2, 1;
+    mv  g1, g3;
+    sr  g2, g2, 5;
+    sl  g2, g2, 1;                  // half-word offset of the word holding bit n-1
+    mv  g3, 0;
+    mv  a0, g5;
+    jsr fprog12;
+    mvD g0, FD_CFG;
+    st  [a0+g2], g3;                // that word: FECU zero-fills half-words
+#if WFE_HT
+    mv  g3, a2;
+// _wifi_dec_fecu_cmd: a further command of the programmed stream (src a1, CTRL g3), then the bounded wait (g0 = 1 on a
+// time-out): the HT-SIG's second, last command
+    .global _wifi_dec_fecu_cmd
+_wifi_dec_fecu_cmd:
+    mv  g4, a1;
+#else
+    mv  g4, a1;
+    mv  g3, FD_CTRL_SINGLE;
+#endif
+    jmp fwait;
+    mvip FR_SRC, g4;
+    mvip FR_CTRL, g3;
+    .size _wifi_dec_fecu_bcc, . - _wifi_dec_fecu_bcc
+
+// bool wifi_dec_lsig(const uint32_t llr[12] /* a0 */, wifiDecLsigT *sig /* a1 */)
+    .global _wifi_dec_lsig
+    .type _wifi_dec_lsig, @function
+_wifi_dec_lsig:
+    mv  g0, a0;
+    mv  a4, a1;
+    mv  g1, _wifi_dec_out;
+    jsr _wifi_dec_fecu_bcc;         // INT active, SC bypassed (SIGNAL is not scrambled)
+    mv  g2, 24;
+    mv  g3, FD_BYP_SC;
+    ld  g1, _wifi_dec_out;
+    mv  a5, _WIFI_DEC_RATE;         // RATE field -> Mbit/s, 0 for an illegal code (src/wifi_dec_tables.c)
+    mv  g5, 0;
+    cmp g0, 0;
+    sl  g1, g1, 8;
+    sr  g1, g1, 8;                  // b = out[0] & 0xFFFFFF
+    sub.ne g1, g1, g1;              // time-out: b = 0
+    sl  g3, g1, 28;
+    sl  g7, g1, 14;                 // b bits 0..17 at 14..31 (even parity over bits 0..17)
+    sr  g3, g3, 28;                 // v = RATE
+    ld.x2 g6, [a5+g3];              // the rate (FD_RATE_LO / FD_RATE_HI of the C reference as a table)
+    lfsr g5, g7;                    // g5 = 0 << 1 | the XOR of all bits of g7 (the TX bit stage's scrambler op)
+    st  [a4+LS_BITS], g1;
+    sl  g4, g1, 15;
+    sr  g4, g4, 20;                 // length = (b >> 5) & 0xFFF
+    sr  g2, g1, 18;                 // tail bits
+    st  [a4+LS_LENGTH], g4;
+    sl  g3, g1, 27;
+    xor g5, 1;                      // ok = parity even
+    sr  g3, g3, 31;                 // reserved bit 4
+    st  [a4+LS_RATE], g6;
+    or  g2, g2, g3;
+    cmp g6, 0;
+    st  [a4+LS_PARITY], g5;
+    sub.eq g5, g5, g5;              // rate 0
+    cmp g4, 0;
+    cmp g2, 0;
+    sub.eq g5, g5, g5;              // length 0  (the flags of cmp g4, 0)
+    sub.ne g5, g5, g5;              // tail / reserved bits set  (the flags of cmp g2, 0)
+    st  [a4+LS_VALID], g5;   rts;
+    mv  g0, g5;
+    nop;
+    .size _wifi_dec_lsig, . - _wifi_dec_lsig
+
+// uint32_t wifi_dec_nsym(uint32_t nd /* g0 */, uint32_t n /* g1 */) = ceil(n / nd)
+// (n < 2^16 and a quotient below 2^11, as the C reference requires: an exact integer divide)
+    .global _wifi_dec_nsym
+    .type _wifi_dec_nsym, @function
+_wifi_dec_nsym:
+    div g2, g1, g0;
+    mv  g4, 1;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    mpy g3, g2, g0;
+    nop;
+    nop;
+    nop;
+    cmp g3, g1;
+    mv  g0, g2;
+    rts;
+    add.ne g0, g0, g4;              // remainder: + 1
+    nop;
+    .size _wifi_dec_nsym, . - _wifi_dec_nsym
+
+// uint32_t wifi_dec_crc_tail(uint32_t c /* g0 */, uint32_t v /* g1 */, uint32_t k /* g2 */)
+//   k (1..3) octets of v into the CRC register c. Clobbers g3, a0.  (The frame end has its own copy inline.)
+    .global _wifi_dec_crc_tail
+    .type _wifi_dec_crc_tail, @function
+_wifi_dec_crc_tail:
+    mv  a0, CRC_TT;                 // (nibble build: two chained nibble steps per octet on the nibble table)
+ct_lp:
+#ifdef WIFI_DEC_CRC_NIBBLE
+    sl  g3, g1, 24;
+    sr  g3, g3, 24;                 // v & 0xFF
+    xor g0, g0, g3;                 // c ^= octet
+    and g3, g0, 15;
+    ld.x2 g3, [a0+g3];
+    sr  g0, g0, 4;
+    sr  g1, g1, 8;
+    fnop;                           // (the loaded word is usable 3 packets later)
+    fnop;
+    sub g2, 1;
+    xor g0, g0, g3;                 // first nibble
+    and g3, g0, 15;
+    ld.x2 g3, [a0+g3];
+    sr  g0, g0, 4;
+    fnop;
+    fnop;
+    cmp g2, 0;
+    xor g0, g0, g3;                 // second nibble
+#else
+    xor g3, g0, g1;
+    sl  g3, g3, 24;
+    sr  g3, g3, 24;                 // (c ^ v) & 0xFF
+    ld.x2 g3, [a0+g3];
+    sr  g0, g0, 8;
+    sr  g1, g1, 8;
+    sub g2, 1;
+    xor g0, g0, g3;
+    cmp g2, 0;
+    nop;
+#endif
+    jmp.ne ct_lp;
+    nop;
+    nop;
+    rts;
+    nop;
+    nop;
+    .size _wifi_dec_crc_tail, . - _wifi_dec_crc_tail
+
+// uint32_t wifi_dec_frame_begin(wifiDecFrameT *f /* a0 */, uint32_t rate /* g0 */, uint32_t length /* g1 */,
+//                               uint32_t flags /* g2 */, uint32_t rfield /* g3: bits 3..0 are read, the rest ignored */)
+// Every legacy rate: N_DBPS = 4 rate; from the RATE field v: m = 3 - (v & 3) (FECU cbits_per_sc), N_BPSC = m ? 2m : 1,
+// N_CBPS = 48 N_BPSC, puncturing 3/4 (0x27 / 6) if v & 4, else 2/3 (7 / 4) for 64-QAM (v = 8), else 1/2 (3 / 2).
+    .global _wifi_dec_frame_begin
+    .type _wifi_dec_frame_begin, @function
+_wifi_dec_frame_begin:
+#if WIFI_DEC_TRUSTED
+// (the station image: the caller validated RATE, LENGTH and the stream flag; the status stays 0 from the clear. WFE_HT:
+// row g3 & 15 < 8 is HT MCS g3 & 7 with N_DBPS = g0; its N_SYM in FO_N_SYM is counted from the L-SIG, + 4: HT-SIG1, 2,
+// HT-STF, HT-LTF -- the symbol number m of the receiver's wfe_llr_out at the last DATA symbol)
+    mv  a1, a0;
+    mv  g7, 0;
+    set.loop FO_WORDS, 1;
+    fnop;
+    st  [a1]+2, g7;                                         loop_begin; loop_end;
+    st  [a0+FO_LENGTH], g1;
+    st  [a0+FO_FLAGS], g2;
+    sl  g5, g3, 28;
+    sl  g4, g0, 2;                  // N_DBPS = 4 rate
+    sr  g5, g5, 28;                 // v = the row of WIFI_DEC_FB
+#if WFE_HT
+    btst g3, 3;                     // (R4: a legacy RATE code; clear: an HT row)
+    sl  g1, g1, 3;
+    mv.eq g4, g0;                   // HT: N_DBPS as passed
+#else
+    sl  g1, g1, 3;
+#endif
+    add g1, 22;                     // n = 22 + 8 length
+    div g2, g1, g4;
+    mv  a1, _WIFI_DEC_FB;           // per row: FECU CONFIG | N_CBPS << 17 | the puncturing period << 26
+    st  [a0+FO_RATE], g0;
+    ld.x2 g5, [a1+g5];
+    st  [a0+FO_NDBPS], g4;
+    st  [a0+FO_N_DEC], g1;
+    sub g0, g0, g0;
+#if WIFI_DEC_INPLACE
+    nop;                            // (the FECU writes the stream in place: no word to clear)
+#else
+    st  _wifi_dec_out, g0;          // take_chunk ORs into word 0
+#endif
+    sl  g6, g5, 6;
+    mpy g7, g2, g4;
+    sr  g6, g6, 23;                 // N_CBPS
+    st  [a0+FO_NCBPS], g6;
+    sr  g0, g6, 2;
+    st  [a0+FO_NW], g0;             // LLR words per symbol
+    cmp g7, g1;
+    mv  g0, 1;
+    add.lo g2, g2, g0;              // q = ceil(n / nd)
+    add.lo g7, g7, g4;              // q nd
+    sub g7, g7, g1;
+    st  [a0+FO_SYM_LEFT], g2;
+#if WFE_HT
+    btst g3, 3;
+    st  [a0+FO_N_PAD], g7;
+    add.eq g2, 4;                   // HT: N_SYM as the L-SIG counts
+#else
+    st  [a0+FO_N_PAD], g7;
+#endif
+    st  [a0+FO_N_SYM], g2;
+    sr  g7, g5, 26;                 // BCC_CONFIG = the puncturing period
+    mv  g3, g6;                     // fprog: coded bits per command = N_CBPS
+    mv  g6, g4;                     // n = N_DBPS
+    sl  g0, g5, 15;
+    jmp fprog;                      // INT + SC active (BYPASS 0); returns 0 (DST: every command writes its own)
+    mv  g1, 0;
+    sr  g0, g0, 15;                 // CONFIG: decode, BCC, m << 4, the channel type (HT rows: 1) << 8
+#else
+    mv  a1, a0;
+    mv  g7, 0;
+    set.loop FO_WORDS, 1;
+    fnop;
+    st  [a1]+2, g7;                                         loop_begin; loop_end;
+    st  [a0+FO_LENGTH], g1;
+    st  [a0+FO_FLAGS], g2;
+    // status without a branch: E_RATE unless R4 (bit 3, set in every legal RATE code); else E_LENGTH (length 0
+    // or > MAX); else E_MODE (no stream flag); else 0
+    sl  g7, g3, 28;
+    sl  g2, g2, 30;
+    sr  g7, g7, 31;                 // R4
+    sr  g2, g2, 31;                 // flags & STREAM
+    xor g7, 1;                      // E_RATE (1) unless R4
+    mv  g5, g1;
+    cmp g2, 0;
+    sub g5, 1;
+    mv  g6, FD_E_MODE;
+    sub.ne g6, g6, g6;              // stream: no E_MODE
+    cmp g5, FD_MAX_PSDU - 1;
+    mv  g5, FD_E_LENGTH;
+    mv.hi g6, g5;                   // length 0 or > MAX
+    cmp g7, 0;
+    sl  g4, g0, 2;                  // N_DBPS = 4 rate
+    mv.eq g7, g6;                   // R4: the length / mode verdict
+    sl  g5, g3, 28;
+    st  [a0+FO_STATUS], g7;
+    cmp g7, 0;
+    sr  g5, g5, 28;                 // v = RATE (the row of WIFI_DEC_FB)
+    jmp.ne fb_ret;
+    sl  g1, g1, 3;
+    add g1, 22;                     // n = 22 + 8 length
+    div g2, g1, g4;
+    mv  a1, _WIFI_DEC_FB;           // per RATE field: FECU CONFIG | N_CBPS << 17 | the puncturing period << 26
+    st  [a0+FO_RATE], g0;           // (src/wifi_dec_tables.c: m = 3 - (v & 3) as FECU cbits_per_sc, N_BPSC = m ? 2m : 1,
+    ld.x2 g5, [a1+g5];              //  N_CBPS = 48 N_BPSC; BCC_CONFIG 6 if R3, else 4 if v & 7 = 0 (64-QAM 2/3), else 2:
+    st  [a0+FO_NDBPS], g4;          //  fprog writes PUNC 0x27, whose low 2 / 4 / 6 bits are the 1/2, 2/3, 3/4 patterns)
+    st  [a0+FO_N_DEC], g1;
+    sub g0, g0, g0;
+    st  _wifi_dec_out, g0;          // take_chunk ORs into word 0
+    sl  g6, g5, 6;
+    mpy g7, g2, g4;
+    sr  g6, g6, 23;                 // N_CBPS
+    st  [a0+FO_NCBPS], g6;
+    sr  g0, g6, 2;
+    st  [a0+FO_NW], g0;             // LLR words per symbol
+    cmp g7, g1;
+    mv  g0, 1;
+    add.lo g2, g2, g0;              // q = ceil(n / nd)
+    add.lo g7, g7, g4;              // q nd
+    sub g7, g7, g1;
+    st  [a0+FO_N_SYM], g2;
+    st  [a0+FO_SYM_LEFT], g2;
+    st  [a0+FO_N_PAD], g7;
+    sr  g7, g5, 26;                 // BCC_CONFIG = the puncturing period
+    mv  g3, g6;                     // fprog: coded bits per command = N_CBPS
+    mv  g6, g4;                     // n = N_DBPS
+    sl  g0, g5, 15;
+    jmp fprog;                      // INT + SC active (BYPASS 0); returns 0 (DST: every command writes its own)
+    mv  g1, 0;
+    sr  g0, g0, 15;                 // CONFIG: decode, BCC, 802.11a, m << FECU_CONFIG_CBITS_PER_SC_B
+#endif
+fb_ret:                             // (also take_chunk's return: g0 is not a result there)
+    rts;
+    mv  g0, g7;
+    nop;
+    .size _wifi_dec_frame_begin, . - _wifi_dec_frame_begin
+
+// ---- take_chunk (a3 = f, f->sym_left as when the next command is issued; g0 = f->emitted, g1 = f->pend loaded by
+// the caller in its jsr slots): lay the last issued command's chunk down at bit `emitted` of wifi_dec_out, then
+// post-process every complete word (falls into post_run). Clobbers as post_run.
+#if WRX_PRE
+// ---- _wfe_pre_hook (WRX_PRE, the station builds; kernels/wifi_rx's frame _wrx_frm): the front end calls it while the
+// IPPU gathers a DATA symbol's carriers (kernels/wifi_fe do_sym). A command's chunk pending and symbols left: take_chunk
+// now -- the call this symbol's wifi_dec_push_symbol makes first, which then finds nothing pending (no output word
+// changes, only when the work is done: in the IPPU's wait). C convention (keeps g8..g11, a12..a15).
+    .global _wfe_pre_hook
+    .type _wfe_pre_hook, @function
+_wfe_pre_hook:                      // (g1 = f->pend, g2 = f->sym_left: loaded in the caller's jsr slots)
+    ld  g0, _wrx_frm + FO_EMITTED;
+    mv  a3, _wrx_frm;
+    cmp g1, 0;
+    cmp.ne g2, 0;                   // pending and symbols left
+    nop;
+    jmp.eq fb_ret;                  // (its slots: harmless)
+    nop;
+    nop;
+#endif
+    .type take_chunk, @function
+take_chunk:
+#if WIFI_DEC_INPLACE
+    ld  g7, [a3+FO_FLAGS];
+    ld  g2, [a3+FO_SLOT];           // P(q): the issued command's DST, half-words from wifi_dec_out
+    cmp g1, 0;
+    sl  g4, g0, 28;
+    jmp.eq fb_ret;                  // nothing pending (WRX_PRE: taken in the IPPU's wait): post_run would find no new word
+    sr  g4, g4, 28;                 // rep = e & 15
+    mv  g3, 0;
+    add g0, g0, g1;                 // e += nb
+    add g4, g4, g1;
+    st  [a3+FO_EMITTED], g0;
+    add g4, 15;
+    st  [a3+FO_PEND], g3;
+    sr  g4, g4, 4;                  // half-words the command wrote
+    add g2, g2, g4;
+    sub g2, 255;                    // P + nhw - 255: >= 2 if the write ran into the guard words behind the ring
+    cmp g2, 2;
+    sr  g2, g2, 1;                  // guard words to copy to the ring start (word 64)
+    jmp.lt tc_post;
+    mv  a0, _wifi_dec_out + 256;
+    mv  a1, _wifi_dec_out + 128;
+    set.loop g2, 5;
+    nop;
+    ld  g3, [a0]+2;                 loop_begin;
+    nop;
+    nop;
+    nop;
+    st  [a1]+2, g3;                 loop_end;
+#else
+    ld  g7, [a3+FO_FLAGS];
+    ld  g5, [a3+FO_SYM_LEFT];       // the chunk buffer: the command was issued with sym_left + 1, i.e. into the first
+    mv  g4, _wifi_dec_chunk;        // buffer (8 words) if sym_left is odd, else into the second, 16 half-words on (and
+    mv  g6, 1;                      // this packet makes g1 from the caller's last jsr slot usable)
+    cmp g1, 0;
+    sr  g2, g0, 5;
+    jmp.eq fb_ret;                  // nothing pending: post_run would find no new word
+    sl  g5, g5, 31;
+    mv  g3, g1;
+#if WFE_HT
+    sr  g5, g5, 26;
+    xor g5, 32;                     // 32 half-words unless sym_left is odd (the HT build: 16-word first buffer)
+#else
+    sr  g5, g5, 27;
+    xor g5, 16;                     // 16 half-words unless sym_left is odd
+#endif
+    add g4, g4, g5;
+    mv  a1, g4;
+    sl  g4, g1, 27;
+    add g3, 31;
+    sr  g4, g4, 27;                 // nb & 31
+    sr  g3, g3, 5;                  // nw
+    sl  g6, g6, g4;
+    cmp g4, 0;
+    sl  g5, g3, 1;
+    sub g5, 2;                      // half-word offset of the chunk's last word
+    ld  g4, [a1+g5];
+    sub g6, 1;                      // (1 << (nb & 31)) - 1
+    sl  g2, g2, 1;
+    nop;
+    and.ne g4, g4, g6;              // (the flags of cmp g4, 0)
+    st  [a1+g5], g4;                // the FECU fills half-words: mask the chunk's last word
+#if FD_RING
+#if WIFI_DEC_LAY_HWL
+    // the ring (include/wifi_dec.h WIFI_DEC_M): stream word w at M(w) = w < 64 ? w : 64 | (w & 63). The stores
+    // post-increment a0 with a0 as a circular buffer (MAG range): words 64..127 when the chunk starts at word 64 or
+    // later (the word after 127 is 64), else words 0..127 (a chunk of <= 9 words from below 64 never reaches 128);
+    // a hardware loop of 7 ops per word (12 with the index arithmetic). The range is reset after the loop.
+    sl  g4, g0, 27;
+    and g5, g2, 126;
+    sr  g4, g4, 27;                 // s = e & 31
+    or  g5, 128;
+    add g0, g0, g1;                 // e += nb (g0 = e from here on: tc_post)
+    cmp g2, 128;
+    mv  g1, 0;
+    mv.lo g5, g2;                   // 2 M(e >> 5)  (the flags of cmp g2, 128)
+    mv  g6, _wifi_dec_out;
+    st  [a3+FO_EMITTED], g0;
+    st  [a3+FO_PEND], g1;
+    and g2, g5, 128;                // the ring half of the chunk's first word: 128 (words 64..127) or 0
+    add g1, g6, g5;
+    add g6, g6, g2;                 // the circular buffer: from out[64] (128 half-words) or from out[0] (256)
+    rsub g2, 256;
+    mv  a0, g1;                     // o = &out[M(e >> 5)]
+    mv  a4, g6;
+    mv  g5, 31;
+    set.range a0, a4, g2;
+    ld  g2, [a1]+2;                 // w (the chunk's first word)
+    ld  g6, [a0+0];                 // carry = o[M(e >> 5)] (zeros from bit e on)
+    set.loop g3, TR_B, TR_E;        // nw words (g3 is free once latched)
+    sub g5, g5, g4;                 // 31 - s
+TR_B:
+    ld  g3, [a1]+2;                 loop_begin;   // the next w (read one past the chunk on the last pass: harmless)
+    sl  g1, g2, g4;
+    or  g6, g6, g1;                 // o[p] = carry | w << s
+    sr  g1, g2, g5;
+    st  [a0]+2, g6;                 // (word 127 -> 64 by the range)
+    sr  g6, g1, 1;                  // carry = (w >> (31 - s)) >> 1
+TR_E:
+    mv  g2, g3;                     loop_end;
+    st  [a0+0], g6;                 // o[next(p)]
+    mv  a4, 0;
+    set.range a0, a4, 0;            // a0 linear again (a reset needs base 0)
+#else
+    // the ring (include/wifi_dec.h WIFI_DEC_M): stream word w at M(w) = w < 64 ? w : 64 | (w & 63). The copy
+    // keeps the half-word index in g0: x' = x + 2 - (((x + 2) & 256) >> 1) (128 -> 64); e is reloaded after it
+    sl  g4, g0, 27;
+    and g5, g2, 126;
+    sr  g4, g4, 27;                 // s = e & 31
+    or  g5, 128;
+    add g0, g0, g1;                 // e += nb
+    cmp g2, 128;
+    mv  g1, 0;
+    mv.lo g5, g2;                   // 2 M(e >> 5)  (the flags of cmp g2, 128)
+    mv  a0, _wifi_dec_out;
+    st  [a3+FO_EMITTED], g0;
+    mv  g0, g5;
+    st  [a3+FO_PEND], g1;
+    ld  g2, [a1]+2;                 // w (the chunk's first word)
+    ld  g6, [a0+g0];                // carry = o[M(e >> 5)] (zeros from bit e on)
+    mv  g5, 31;
+    sub g5, g5, g4;                 // 31 - s
+    fnop;                           // (a loaded word is usable 3 packets later: sl / or are the loop's 1st packet)
+tr_lp:
+    sl  g1, g2, g4;
+    or  g6, g6, g1;                 // o[p] = carry | w << s
+    st  [a0+g0], g6;
+    add g0, 2;
+    sr  g1, g2, g5;
+    and g6, g0, 256;
+    sub.ucc g3, 1;                  // (a jump needs one packet after the op that sets its flags)
+    sr  g6, g6, 1;
+    ld  g2, [a1]+2;                 // the next w
+    jmp.ne tr_lp;
+    sub g0, g0, g6;                 // word 128 -> 64
+    sr  g6, g1, 1;                  // carry = (w >> (31 - s)) >> 1
+    st  [a0+g0], g6;                // o[next(p)]
+    ld  g0, [a3+FO_EMITTED];        // (tc_post's sr g0 is 4 packets later)
+#endif
+#else
+    mv  g5, _wifi_dec_out;
+    add g5, g5, g2;
+    sl  g4, g0, 27;
+    mv  a0, g5;                     // o = &out[e >> 5]
+    sr  g4, g4, 27;                 // s = e & 31
+    mv  g5, 31;
+    ld  g2, [a1]+2;                 // w (the chunk's first word)
+    sub g5, g5, g4;                 // 31 - s
+    ld  g6, [a0+0];                 // carry = o[0] (zeros from bit e on)
+    add g0, g0, g1;                 // e += nb
+    mv  g1, 0;
+    st  [a3+FO_EMITTED], g0;
+    st  [a3+FO_PEND], g1;
+tc_lp:
+    sl  g1, g2, g4;
+    sub g3, 1;
+    or  g6, g6, g1;                 // o[k] = carry | w << s
+    cmp g3, 0;
+    sr  g1, g2, g5;
+    ld  g2, [a1]+2;                 // the next w
+    jmp.ne tc_lp;
+    st  [a0]+2, g6;
+    sr  g6, g1, 1;                  // carry = (w >> (31 - s)) >> 1
+    st  [a0+0], g6;                 // o[nw]
+#endif
+#endif
+tc_post:
+    sl  g7, g7, 29;
+    sr  g7, g7, 31;                 // flags & RAW
+    cmp g7, 0;
+    sr  g0, g0, 5;                  // complete words
+    jmp.ne fb_ret;                  // RAW: no post-processing
+    ld  g1, [a3+FO_STARTED];        // (post_run's first operands)
+    ld  g2, [a3+FO_LENGTH];
+// ---- post_run2 (a3 = f, g0 = complete stream words; g1 = f->started, g2 = f->length loaded by the caller):
+// PSDU words + CRC up to the available words (wifi_dec.c post_run, FECU-descrambler mode: the
+// scrambler words stay 0). Clobbers g0..g7, a0..a2, a4..a6.
+//   (a label inside take_chunk: the fall-through must not depend on the linker's function order)
+post_run2:
+#if WIFI_DEC_INPLACE
+#if WIFI_HT_AMPDU
+// the MPDU walker (HT stage 2, docs/ST2_VSPA.md): the PSDU as MPDUs. A plain PSDU is ONE MPDU of LENGTH octets; an
+// A-MPDU (WIFI_DEC_F_AGG, the HT-SIG's aggregation bit) a chain of delimiters and MPDUs. A delimiter (signature 0x4E,
+// CRC-8) is rewritten in place as the verdict word of the in-band format (length of the MPDU behind it, bits 11..0, 0:
+// none -- an invalid or zero-length delimiter, then the next word is looked at --; bit 12: the FCS verdict of the MPDU
+// that ended in front of it); every MPDU is checked by the CRC-32 residue, its tail word masked to its octets. The
+// first 7 words of an A-MPDU's MPDU are latched (G while G holds no good one of this PPDU, else B), and a good QoS data
+// MPDU to us updates the Block Ack scoreboard (_wsta_ba words 4, 5). In place: the FECU wrote the words where they
+// belong, wifi_dec_post_crc runs the CRC only (a0 = wifi_dec_out, a8 = the nibble table, a4..a6 kept).
+    ldh g3, _wifi_dec_out - 1;      // SERVICE (the stream's first half-word; the PSDU is word-aligned behind it)
+    ld  g7, [a3+FO_PW];             // j
+    mv  g6, g0;
+    mv  g5, g2;
+    add g5, 3;
+    sub g6, 1;                      // lim = words - 1
+    sr  g5, g5, 2;                  // nwp
+    mv  a2, a3;
+    cmp g6, g5;
+    add a2, FO_S1;                  // &f->post.s1 (wifi_dec_post_crc keeps a1, a2)
+    cmp g1, 0;
+    mv.hi g6, g5;                   // lim <= nwp  (the flags of cmp g6, g5) lint:ok
+    jmp.ne wl;                      // started
+    mv  a4, g6;
+    mv  a1, CRC_TAB;
+    cmp g0, 0;
+    and g5, g3, 127;                // seed
+    mv  g4, 0;
+    jmp.eq pr_end;                  // not started, no word yet (j = 0)
+    xor g3, g3, g5;                 // SERVICE without the seed bits
+    ld  g6, [a3+FO_FLAGS];
+    st  [a3+FO_SEED], g5;
+    st  [a3+FO_SERVICE], g3;
+    st  [a3+FO_S1], g4;             // the ring index 2 M(0) of wifi_dec_post_crc
+    mv  g5, 1;
+    st  [a3+FO_STARTED], g5;
+    btst g6, 3;                     // WIFI_DEC_F_AGG
+    mv  g1, g2;                     // a plain PSDU is ONE MPDU of LENGTH octets (no header latch: the MAC reads
+    mv  g7, 0;                      // wifi_dec_out) ...
+    sub.ne g1, g1, g1;              // ... an A-MPDU starts with a delimiter (length 0: a delimiter is expected)
+    mv  g5, 0;
+// dl_acc: an MPDU of g1 octets begins at word j (g7): REM full words, TK tail octets, g5 header words to latch
+dl_acc:
+    ld  g3, [a3+FO_OKF];
+    sr  g6, g1, 2;
+    and g4, g1, 3;
+    mv  g2, _wdec_mh;               // latch G ...
+    st  [a3+FO_REM], g6;
+    st  [a3+FO_TK], g4;
+    btst g3, 1;
+    mv  g3, -1;
+    add.ne g2, WDEC_MH_B;           // ... or B once G holds a good MPDU's header of this PPDU
+    st  [a3+FO_HREM], g5;
+    st  [a3+FO_CRC], g3;
+    st  [a3+FO_MHP], g2;
+// wl: the walk over the words that are final (j = g7 .. lim = a4)
+wl:
+    ld  g6, [a3+FO_REM];
+    ld  g5, [a3+FO_HREM];
+    ld  g3, [a3+FO_S1];
+    mv  g0, a4;
+    sub g0, g0, g7;                 // words available
+    cmp g0, 0;
+    mv  g4, 1;
+    jmp.le pr_end;
+    cmp g6, 0;
+    mv  a5, g3;                     // the ring index of word j
+    jmp.eq wl_nc;                   // no full word left: the MPDU's tail word, or a delimiter
+    cmp g0, g6;
+    cmp g5, 0;
+    mv.hi g0, g6;                   // n = min(available, REM)
+    mv.ne g0, g4;                   // an A-MPDU's header words one at a time (latched below)
+    sub g6, g6, g0;
+    add g7, g7, g0;
+    st  [a3+FO_REM], g6;
+    jsr _wifi_dec_post_crc;         // (table a1, state a2, n g0): PSDU words + CRC
+    st  [a3+FO_PW], g7;
+    nop;
+    ld  g5, [a3+FO_HREM];
+    ld  g2, [a3+FO_MHP];
+    ld  g6, [a3+FO_REM];
+    ld  g4, [a3+FO_TK];
+    mv  g0, a5;
+    ld  g7, [a3+FO_PW];
+    cmp g5, 0;
+    ld  g1, [a0+g0];                // the span's first word (a0 = wifi_dec_out)
+    mv  g3, 1;
+    sub.ne g5, g5, g3;
+    mv  g0, 2;
+    st  [a3+FO_HREM], g5;
+    st  [g2+0], g1;                 // into the header latch (HREM = 0: its word 7, never read)
+    add.ne g2, g2, g0;
+    cmp g6, 0;
+    st  [a3+FO_MHP], g2;
+    cmp g4, 0;
+    jmp.ne wl;                      // full words left (the flags of cmp g6, 0) lint:ok
+    ld  g0, [a3+FO_CRC];
+    nop;
+    jmp.ne wl;                      // the tail word comes next (the flags of cmp g4, 0)
+    nop;
+    nop;
+// mp_end: g0 = the CRC register over the whole MPDU, its FCS included: the residue says FCS ok
+// (the MPDU padded with zero octets to its word end: the residue of a good FCS followed by 4 - TK zero octets, _wdec_res)
+mp_end:
+    ld  g7, [a3+FO_TK];
+    ld  g3, [a3+FO_OKF];
+    ld  g4, [a3+FO_HREM];
+    ld  g5, [a3+FO_FLAGS];
+    mv  a6, _wdec_res;
+    st  [a3+FO_CRC], g0;            // (the record's CRC word: the register of the PSDU's last MPDU, padded)
+    ld.x2 g1, [a6+g7];
+    mv  g6, 0;
+    st  [a3+FO_TK], g6;
+    and g5, 8;
+    xor g5, 8;                      // 0: an A-MPDU
+    cmp g0, g1;
+    mv  g0, 1;
+    mv.eq g6, g0;                   // ok
+    st  [a3+FO_LOK], g6;
+    or  g3, g3, g6;
+    sub g6, 1;                      // ok: 0, bad: -1
+    or  g4, g4, g6;
+    or  g4, g4, g5;                 // 0: an MPDU of an A-MPDU with a good FCS and its 7 header words latched
+    ld  g2, [a3+FO_MHP];
+    cmp g4, 0;
+    mv  g0, 2;
+    or.eq g3, g3, g0;               // (G keeps it: the next MPDUs latch into B)
+    st  [a3+FO_OKF], g3;
+    jmp.ne wl;
+    ld  g7, [a3+FO_PW];
+    sub g2, 14;                     // the header (MHP is behind its 7 words)
+    ld  g6, WIFI_DEC_OWN;           // own MAC (the MAC's config copy)
+    ld  g3, WIFI_DEC_OWN + 2;
+    ld  g0, [g2+0];                 // FC | Duration << 16
+    ld  g1, [g2+2];                 // A1 octets 0..3
+    ld  g4, [g2+4];                 // A1 octets 4..5 | A2 << 16
+    ld  g5, [g2+12];                // QoS control (| octets 26, 27 << 16)
+    mv  a0, WIFI_DEC_BA;            // words 4, 5 of the Block Ack PSDU = the scoreboard
+    and g0, g0, 0x8C;               // (a 32-bit AND: andS would keep the Duration)
+    xor g1, g1, g6;
+    xor g4, g4, g3;
+    xor g0, 0x88;                   // 0: QoS data
+    sl  g4, g4, 16;
+    or  g0, g0, g1;
+    ld  g1, [g2+10];                // sequence control << 16
+    or  g0, g0, g4;                 // 0: QoS data to us
+    ld  g6, [a3+FO_DUE];
+    cmp g0, 0;
+    ld  g3, [a0+0];                 // BA control | WinStart << 20
+    jmp.ne wl;
+    ld  g2, [a0+2];                 // the bitmap, WinStart .. + 31 (word 6, + 32 .. + 63, stays 0: buffer size 32)
+    sl  g4, g5, 28;
+// the compressed Block Ack's partial state (802.11-2020 10.25.6.4) per PPDU: WinStart = the lowest SN of the PPDU's
+// counted MPDUs, any order (a retransmitted SN behind new ones, gaps); with buffer size 32 they span < 32
+    sr  g1, g1, 20;                 // SN
+    sr  g4, g4, 16;                 // TID << 12
+    sl  g0, g1, 20;
+    add g4, 5;                      // BA control: the TID, compressed, no acknowledgment
+    or  g4, g4, g0;                 // word 4 with WinStart = SN
+    cmp g6, 0;                      // the PPDU's first counted MPDU: a fresh scoreboard
+    mv  g7, 0;
+    mv.eq g3, g4;
+    mv.eq g2, g7;
+    sr  g0, g3, 20;                 // WinStart
+    sub g0, g1, g0;
+    sl  g0, g0, 20;
+    sr.s g0, g0, 20;                // d = SN - WinStart (mod 4096, signed)
+    abs g7, g0;
+    cmp g0, 0;
+    mv  g1, 1;
+    sub.lt g0, g0, g0;              // d < 0: the new WinStart, bit 0 ...
+    sub.ge g7, g7, g7;              // ... and the bitmap shifted up by -d (else by 0)
+    mv.lt g3, g4;
+    sl  g1, g1, g0;                 // 1 << d
+    cmp g0, 32;
+    cmp g7, 32;
+    sub.hs g1, g1, g1;              // 32 or more ahead: outside the window, not counted
+    sub.hs g2, g2, g2;              // WinStart moved 32 or more back: the older bits leave the window
+    sl  g2, g2, g7;
+    sl  g5, g5, 25;
+    sr  g5, g5, 30;                 // the ack policy (0: Normal Ack = an implicit BlockAckReq)
+    or  g2, g2, g1;
+    cmp g5, 0;
+    or  g6, 1;                      // DUE | 1 ...
+    mv  g0, 2;
+    or.eq g6, g6, g0;               // ... | 2 with Normal Ack
+    st  [a0+0], g3;
+    st  [a0+2], g2;
+    jmp wl;
+    st  [a3+FO_DUE], g6;
+    ld  g7, [a3+FO_PW];
+// wl_nc: one word outside every CRC span (a5 = its ring index, g7 = j < lim): the MPDU's last, partial word (its TK
+// octets; the rest -- its padding, or the octets past LENGTH -- is zeroed in place before the CRC runs over the word),
+// or (TK = 0) a delimiter candidate (no CRC: wl_dl steps the ring index itself)
+wl_nc:
+    ld  g4, [a3+FO_TK];
+    mv  a0, _wifi_dec_out;
+    mv  g0, a5;
+    mv  g3, 1;
+    ld  g5, [a0+g0];                // the word
+    add g7, 1;
+    sl  g2, g4, 3;                  // 8 k
+    st  [a3+FO_PW], g7;
+    sl  g3, g3, g2;
+    sub g3, 1;                      // (1 << 8 k) - 1
+    cmp g2, 0;
+    and g3, g3, g5;
+    mv  g1, g5;
+    st  [a0+g0], g3;                // (k > 0) the octets past the MPDU zeroed
+    jsr.ne _wifi_dec_post_crc;      // (k > 0; n g0 = 1) the word into the CRC register (-> g3; keeps g2, g5)
+    mv  g0, 1;
+    sr  g6, g5, 24;                 // (wl_dl: the signature octet)
+    cmp g2, 0;
+    nop;
+    jmp.ne mp_end;                  // the MPDU's tail word
+    mv  g0, g3;
+    cmp g6, 0x4E;
+// wl_dl: g1 = a delimiter candidate (EOF | length << 4 | CRC-8 << 16 | 0x4E << 24), g7 = j + 1: CRC-8 (x^8 + x^2 + x +
+// 1, all ones, complemented) over its 16 low bits, only if the signature is there (else one step: the check fails);
+// not a delimiter -> length 0, i.e. the next word is looked at (the standard's 4-octet search). The word is rewritten:
+// the validated length | the verdict of the MPDU before << 12. The ring index steps here (128 -> 64)
+wl_dl:
+    mv  g7, 0xE0;
+    sl  g0, g1, 16;
+    mv  g4, 16;
+    sr  g0, g0, 16;
+    mv  g2, 1;
+    mv.ne g4, g2;                   // (the flags of cmp g6, 0x4E)
+    xor g0, 0xFF;
+    ld  g3, [a3+FO_LOK];
+    mv  g6, a5;
+    sr  g2, g1, 16;
+    set.loop g4, 3;
+    sl  g1, g1, 16;
+    btst g0, 0;                                             loop_begin;
+    sr  g0, g0, 1;
+    xor.ne g0, g0, g7;                                      loop_end;
+    xor g2, g2, g0;
+    sr  g1, g1, 20;                 // the MPDU's length
+    cmp g2, 0x4EFF;                 // the signature and a good CRC-8
+    sl  g3, g3, 12;
+    sub.ne g1, g1, g1;
+    mv  g4, g6;
+    or  g3, g3, g1;
+    add g4, 2;
+    st  [a0+g6], g3;
+    mv  g2, g4;
+    and g2, 256;                    // (andS: the index is < 2^16)
+    sr  g2, g2, 1;
+    mv  g5, 7;
+    sub g4, g4, g2;
+    jmp dl_acc;
+    st  [a3+FO_S1], g4;
+    ld  g7, [a3+FO_PW];
+pr_end:
+    rts;
+    st  [a3+FO_PW], g7;             // (lint:ok -- from wl's exits; wl_dl's slots go to dl_acc)
+    nop;
+#else
+    ldh g3, _wifi_dec_out - 1;      // SERVICE (the stream's first half-word; the PSDU is word-aligned behind it)
+    ld  g7, [a3+FO_PW];             // j
+    mv  g4, 0;
+    cmp g1, 0;
+    and g5, g3, 127;                // seed
+    jmp.ne pr_go;
+    cmp g0, 0;
+    xor g3, g3, g5;                 // SERVICE without the seed bits
+    jmp.eq pr_end;                  // not started, no word yet (j = 0)
+    mv  g7, 0;
+    st  [a3+FO_SEED], g5;
+    st  [a3+FO_SERVICE], g3;
+    st  [a3+FO_S1], g4;             // the ring index 2 M(0) of wifi_dec_post_crc
+    mv  g5, -1;
+    st  [a3+FO_CRC], g5;
+    mv  g5, 1;
+    st  [a3+FO_STARTED], g5;
+pr_go:
+    mv  g5, g2;
+    add g5, 3;
+    sr  g6, g2, 2;                  // ncrc = L >> 2: the FCS runs through the register too (residue check)
+    sr  g5, g5, 2;                  // nwp
+    sub g0, 1;                      // lim = words - 1
+    cmp g0, g5;
+    mv  a2, a3;
+    mv.hi g0, g5;                   // lim <= nwp
+    mv  a4, g0;
+    cmp g0, g6;
+    add a2, FO_S1;                  // &f->post.s1
+    mv.lo g6, g0;                   // m1 = min(lim, ncrc)
+    cmp g6, g7;
+    mv  a1, CRC_TAB;
+    jmp.ls pr_x;                    // m1 <= j: no CRC span
+    nop;
+    nop;
+    jsr _wifi_dec_post_crc;         // [j, m1): CRC in place
+    sub g0, g6, g7;
+    nop;
+pr_x:
+    mv  g7, a4;                     // j = lim: the words behind ncrc (the FCS) need no pass
+pr_end:
+    st  [a3+FO_PW], g7;      rts;
+    nop;
+    nop;
+#endif // WIFI_HT_AMPDU
+#else
+    ld  g3, _wifi_dec_out;
+    ld  g7, [a3+FO_PW];             // j
+    mv  g4, 0;
+    cmp g1, 0;
+    sl  g5, g3, 25;
+    jmp.ne pr_go;
+    cmp g0, 0;
+    sr  g5, g5, 25;                 // seed = raw0 & 0x7F
+    jmp.eq pr_end;                  // not started, no word yet (j = 0)
+    xor g3, g3, g5;                 // d0 = raw0 & ~0x7F
+    mv  g7, 0;
+    st  [a3+FO_SEED], g5;
+    st  [a3+FO_D0], g3;
+    st  [a3+FO_S1], g4;
+#if FD_RING
+    mv  g6, 2;
+    st  [a3+FO_S2], g6;             // the ring indices of wifi_dec_post_crc: 2 M(0), 2 M(1)
+#else
+    st  [a3+FO_S2], g4;
+#endif
+    sl  g3, g3, 16;
+    mv  g5, -1;
+    sr  g3, g3, 16;
+    st  [a3+FO_CRC], g5;
+    mv  g5, 1;
+    st  [a3+FO_SERVICE], g3;
+    st  [a3+FO_STARTED], g5;
+pr_go:
+    mv  g5, g2;
+    mv  g6, g2;
+    add g5, 3;
+    sub g6, 4;
+    sr  g5, g5, 2;                  // nwp
+    cmp g2, 4;
+    sr  g6, g6, 2;
+    sub g0, 1;                      // lim = words - 1
+    cmp g0, g5;
+    sub.lo g6, g6, g6;              // ncrc (the flags of cmp g2, 4: the idiom cmp a; x; cmp b; op(a)) lint:ok
+#if FD_RING
+    mv.hi g0, g5;                   // lim <= nwp
+    mv  a4, g0;
+    cmp g0, g6;
+    mv  a2, a3;
+    mv.lo g6, g0;                   // m1 = min(lim, ncrc)
+    cmp g6, g7;
+    add a2, FO_S1;                  // &f->post.s1 (wifi_dec_post_crc keeps a1, a2)
+    jmp.ls pr_t;                    // m1 <= j: no CRC span
+    mv  a1, CRC_TAB;
+    mv  a5, g6;
+    jsr _wifi_dec_post_crc;         // [j, m1): PSDU + CRC (the ring variant keeps the index in post.s1)
+    sub g0, g6, g7;
+    nop;
+    mv  g7, a5;                     // j = m1
+pr_t:
+    mv  g0, a4;
+    cmp g0, g7;
+    ld  g1, [a3+FO_CRC];
+    jmp.ls pr_end;                  // lim <= j
+    sub g0, g0, g7;
+    nop;
+    jsr _wifi_dec_post_crc;         // [j, lim): the FCS words, CRC register update discarded
+    mv  a6, g1;
+    nop;
+#else
+    mv.hi g0, g5;                   // lim <= nwp
+    mv  a2, a3;
+    mv  a4, g0;
+    cmp g0, g6;
+    mv  g5, g7;
+    mv.lo g6, g0;                   // m1 = min(lim, ncrc)
+    cmp g6, g7;
+    add a2, FO_S1;                  // &f->post.s1 (wifi_dec_post_crc keeps a1, a2)
+    mv  a5, g6;
+    jmp.ls pr_t;                    // m1 <= j: no CRC span
+    mv  a1, CRC_TAB;
+    sub g0, g6, g7;
+    jsr pcrc;                       // [j, m1): PSDU + CRC
+    mv  g1, _wifi_dec_out;
+    sl  g5, g5, 1;
+    mv  g7, a5;                     // j = m1
+pr_t:
+    mv  g0, a4;
+    ld  g1, [a3+FO_CRC];
+    cmp g0, g7;
+    mv  g5, g7;
+    jmp.ls pr_end;                  // lim <= j
+    sub g0, g0, g7;
+    mv  a6, g1;
+    jsr pcrc;                       // [j, lim): the FCS words, CRC register update discarded
+    mv  g1, _wifi_dec_out;
+    sl  g5, g5, 1;
+#endif
+    mv  g1, a6;
+    mv  g7, a4;
+pr_end:                             // (from pr_t: g1 = f->crc as loaded there, stored back unchanged; from post_run2's
+                                    // not-started exit g1 = f->started = 0: the start sets the CRC to -1 anyway)
+    st  [a3+FO_PW], g7;      rts;
+    st  [a3+FO_CRC], g1;
+    nop;
+#endif
+    .size take_chunk, . - take_chunk
+
+#if !FD_RING
+// pcrc: wifi_dec_post_crc(&out[j], CRC_TAB (a1), &f->post.s1 (a2), g0); the caller's jsr slots
+// set g1 = wifi_dec_out, g5 = 2 j.  (The ring build calls wifi_dec_post_crc with j directly.)
+    .type pcrc, @function
+pcrc:
+    add g1, g1, g5;
+    jmp _wifi_dec_post_crc;
+    mv  a0, g1;
+    nop;
+    .size pcrc, . - pcrc
+#endif
+
+// void wifi_dec_push_symbol(wifiDecFrameT *f /* a0 */, const uint32_t *llr /* a1 */)
+// The FECU is idle (the previous push or frame_begin waited for it). First the previous command's chunk is laid down
+// and post-processed (PSDU words + CRC) -- meanwhile the caller's source may still be in the making: a 64-QAM symbol's
+// LLR order runs on the IPPU (kernels/wifi_fe wfe_qam), and WIFI_DEC_SRC_WAIT, if the build defines it, waits for it
+// (docs/OFDM_RATES_PLAN.md section 9). Then the symbol's command is issued on the caller's buffer (no copy), into the
+// chunk buffer chosen by sym_left (odd: the first, larger one: the last command always lands there), and the bounded
+// wait, so that the caller may reuse its buffer.
+    .global _wifi_dec_push_symbol
+    .type _wifi_dec_push_symbol, @function
+_wifi_dec_push_symbol:
+    ld  g0, [a0+FO_SYM_LEFT];
+    ld  g3, [a0+FO_STATUS];
+    mv  a3, a0;
+    mv  g4, a1;
+#if WIFI_DEC_TRUSTED
+    cmp g0, 0;                      // sym_left 0: only after a FECU time-out (the status is set): a plain return
+    nop;
+    jmp.eq fb_ret;
+    ld  g0, [a3+FO_EMITTED];
+    ld  g1, [a3+FO_PEND];
+#else
+    cmp g0, 0;
+    mv  g2, FD_E_NSYM;              // (for ps_none)
+    jmp.eq ps_none;
+    ld  g0, [a3+FO_EMITTED];        // (take_chunk's operands; harmless for ps_none)
+    ld  g1, [a3+FO_PEND];
+#endif
+    ATB 8
+    jsr take_chunk;                 // the previous command's chunk
+    mvip FR_SRC, g4;                  // SRC: the caller's LLR words (the FECU is idle: read only at the start below)
+    nop;
+    ATE 8
+#ifdef WIFI_DEC_SRC_WAIT
+    ATB 15
+    jsr _wipw;                      // the source is complete: the bounded IPPU wait of WIFI_DEC_SRC_WAIT (clobbers g1..g3)
+    mv  g2, WIFI_DEC_SRC_SPINS;
+    mv  a5, WIFI_DEC_SRC_TO;        // (its time-out counter)
+    ATE 15
+#endif
+    ld  g1, [a3+FO_FED];
+    ld  g0, [a3+FO_SYM_LEFT];
+    ld  g5, [a3+FO_N_PAD];
+    mv  g6, FD_CTRL_QUEUE;
+    mv  g7, FD_CTRL_FIRST;
+    cmp g1, 0;
+    cmp g0, 2;
+    or.eq g6, g6, g7;               // first command (the flags of cmp g1, 0)
+    mv  g7, FD_CTRL_2LAST;
+    or.eq g6, g6, g7;               // (the flags of cmp g0, 2)
+    cmp g0, 1;
+    mv  g7, FD_CTRL_LAST;
+    or.eq g6, g6, g7;
+    sub.ne g5, g5, g5;              // NUM_PAD: N_PAD with the last command, else 0
+#if WIFI_DEC_INPLACE
+    ld  g4, [a3+FO_EMITTED];
+    mvip FR_NUM_PAD, g5;
+    mv  g5, _wifi_dec_out;
+    nop;
+    sr  g2, g4, 4;
+    sub g2, 1;                      // q: the PSDU half-word of stream bit e (-1: SERVICE)
+    and g3, g2, 127;
+    cmp g2, 128;
+    or  g3, 128;
+    mv.lt g3, g2;                   // P(q): half-words 128..255 are the ring
+    sl  g7, g4, 28;
+    st  [a3+FO_SLOT], g3;
+    sr  g7, g7, 4;                  // num_repeat_write_bits = e & 15
+    add g2, g5, g3;
+    or  g2, g2, g7;
+    ld  g3, [a3+FO_NDBPS];
+    mvip FR_DST, g2;
+#else
+    sl  g3, g0, 31;
+    mv  g2, _wifi_dec_chunk;
+#if WFE_HT
+    sr  g3, g3, 26;                 // (the HT build: 32 half-words on)
+#else
+    sr  g3, g3, 27;                 // DST: sym_left odd: chunk0 (16 half-words on; the last command lands there),
+#endif
+    add g2, g2, g3;                 // even: chunk1 (the first 8 words)
+    mvip FR_NUM_PAD, g5;
+    ld  g3, [a3+FO_NDBPS];
+    ld  g4, [a3+FO_EMITTED];
+    mvip FR_DST, g2;
+#endif
+    mvip FR_CTRL, g6;             // start
+    sub g0, 1;
+    add g1, g1, g3;                 // fed += N_DBPS
+    sub g3, g1, g4;                 // fed - e
+    mv  g7, g3;
+    sub g7, FD_STREAM_DEPTH;
+    st  [a3+FO_FED], g1;
+    cmp g7, 0;
+    cmp g0, 0;
+    sub.le g7, g7, g7;              // fed - e - 384 > 0: pend = that, else 0
+    mv.eq g7, g3;                   // last (sym_left now 0): pend = fed - e
+    st  [a3+FO_SYM_LEFT], g0;
+    ATB 9
+    jsr fw_lp;                      // this command done: the caller's buffer is free again
+    st  [a3+FO_PEND], g7;
+    mvD g2, FD_SPINS;
+    ATE 9
+    cmp g0, 0;
+    mv  g1, FD_E_FECU;
+    jmp.eq fb_ret;                  // in time: return (fb_ret's delay slot writes g0: no result here)
+    sub g2, g2, g2;                 // (for the time-out)
+    st  [a3+FO_FECU_TO], g0;        // (in time: 0, as it is)
+                                    // FECU time-out (g0 = 1, g1 = E_FECU, g2 = 0)
+    rts;
+    st  [a3+FO_STATUS], g1;
+    st  [a3+FO_SYM_LEFT], g2;
+#if !WIFI_DEC_TRUSTED
+ps_none:                            // more symbols than the frame has: E_NSYM unless already failed (g2)
+    cmp g3, 0;
+    rts;
+    mv.eq g3, g2;
+    st  [a3+FO_STATUS], g3;
+#endif
+    .size _wifi_dec_push_symbol, . - _wifi_dec_push_symbol
+
+// uint32_t wifi_dec_frame_end(wifiDecFrameT *f /* a0 */, wifiDecResultT *r /* a1 */)
+    .global _wifi_dec_frame_end
+    .type _wifi_dec_frame_end, @function
+_wifi_dec_frame_end:
+    ld  g3, [a0+FO_STATUS];
+    ld  g1, [a0+FO_SYM_LEFT];
+    mv  a3, a0;
+    mv  a7, a1;
+    sub g2, g2, g2;
+    mv  g0, FD_E_NSYM;
+    st  [a1+RS_SEED], g2;
+    st  [a1+RS_SERVICE], g2;
+    cmp g3, 0;
+    st  [a1+RS_CRC], g2;
+    mv.eq g3, g0;                   // no error so far: E_NSYM if symbols are missing
+    cmp.eq g1, 0;                   // (the flags of cmp g3, 0)
+    st  [a1+RS_FCSRX], g2;
+    jmp.ne fe_out;                  // an error, or symbols missing
+    st  [a1+RS_FCSOK], g2;
+    mvD g2, FD_SPINS;
+    jsr fw_lp;
+    nop;
+    nop;
+    cmp g0, 0;
+    st  [a3+FO_FECU_TO], g0;
+    jmp.ne fe_out;
+    mv  g3, FD_E_FECU;              // (the other path sets g3 = 0 after take_chunk)
+#if WIFI_DEC_INPLACE
+    ld  g1, [a3+FO_PEND];           // (in place: take_chunk tests it at its third op -- loaded in the jsr's last slot it
+                                    // read fwait's g1, often 0: the last command's guard words were never copied back
+                                    // and a PSDU whose last command crossed the ring's end lost its last word; ISS
+                                    // 2026-11-28, docs/ST2_VSPA.md)
+#else
+    nop;
+#endif
+    jsr take_chunk;
+    ld  g0, [a3+FO_EMITTED];
+    ld  g1, [a3+FO_PEND];
+    ld  g7, [a3+FO_FLAGS];
+    ld  g0, [a3+FO_N_DEC];
+    mv  g3, 0;
+    nop;
+    sl  g7, g7, 29;
+    sr  g7, g7, 31;
+    cmp g7, 0;
+    add g0, 31;
+    jmp.ne fe_out;                  // RAW: no post-processing (g3 = 0; the slots: g0 is fe_out's result there)
+    sr  g0, g0, 5;
+    add g0, 1;                      // +1: the last PSDU word may read the word after bit n-1
+    jsr post_run2;
+    ld  g1, [a3+FO_STARTED];        // (post_run2 reads it three packets on, g2 much later)
+    ld  g2, [a3+FO_LENGTH];
+#if WIFI_HT_AMPDU
+    // the result (the walker's): a plain PSDU as the in-place decoder's (CRC = the register, FCS word = the residue, ok =
+    // the residue check); an A-MPDU: ok = a good MPDU's header is latched (the MAC's frame: wifi_rx_glue copies latch G
+    // into the record), but not for one to us without a Block Ack due; FCS word = the last MPDU's verdict (the others
+    // are in the verdict words in the PSDU)
+    ld  g5, [a3+FO_DUE];
+    ld  g4, [a3+FO_OKF];
+    ld  g6, [a3+FO_LOK];
+    ld  g7, [a3+FO_FLAGS];
+    ld  g2, [a3+FO_SEED];
+    ld  g3, [a3+FO_SERVICE];
+    ld  g0, [a3+FO_CRC];
+    mvD g1, 0xDEBB20E3;
+    btst g7, 3;                     // WIFI_DEC_F_AGG
+    st  [a7+RS_SEED], g2;
+    mv.ne g1, g6;
+    and.ne g4, 2;
+    cmp g5, 1;                      // to us, no Block Ack due: "not ok" for the MAC (no ACK, no NAV)
+    st  [a7+RS_SERVICE], g3;
+    sub.eq g4, g4, g4;
+    st  [a7+RS_CRC], g0;
+    st  [a7+RS_FCSOK], g4;
+    st  [a7+RS_FCSRX], g1;
+#elif WIFI_DEC_INPLACE
+    // post_final: mask the octets past LENGTH, the last L & 3 octets into the register, the residue check
+    ld  g1, [a3+FO_LENGTH];
+    ld  g2, [a3+FO_SEED];
+    ld  g3, [a3+FO_SERVICE];
+    mv  a0, _wifi_dec_out;
+    mv  g4, 1;
+    sl  g5, g1, 30;
+    sr  g6, g1, 2;                  // w = L >> 2
+    sr  g5, g5, 27;                 // 8 k, k = L & 3
+    st  [a7+RS_SEED], g2;
+    sl  g6, g6, 1;
+    st  [a7+RS_SERVICE], g3;
+    and g2, g6, 126;
+    cmp g6, 128;
+    or  g2, 128;
+    mv.lo g2, g6;                   // 2 M(w)
+    sl  g4, g4, g5;
+    ld  g1, [a0+g2];
+    ld  g0, [a3+FO_CRC];
+    sub g4, 1;                      // (1 << 8 k) - 1
+    cmp g5, 0;
+    mv  a1, CRC_TT;
+    jmp.eq fe_nt;                   // k = 0
+    and g1, g1, g4;
+    sr  g7, g5, 2;                  // 2 k nibble steps
+    st  [a0+g2], g1;                // the octets past LENGTH zeroed
+    set.loop g7, FN_B, FN_E;
+    xor g0, g0, g1;
+FN_B:
+    and g3, g0, 15;                 loop_begin;
+    ld.x2 g3, [a1+g3];
+    sr  g0, g0, 4;
+    nop;
+    nop;
+FN_E:
+    xor g0, g0, g3;                 loop_end;
+fe_nt:
+    mvD g1, 0xDEBB20E3;             // the CRC-32 residue of a frame with a good FCS
+    st  [a7+RS_CRC], g0;
+    cmp g0, g1;
+    mv  g2, 0;
+    mv  g3, 1;
+    mv.eq g2, g3;
+    st  [a7+RS_FCSRX], g1;
+    st  [a7+RS_FCSOK], g2;
+#else
+    // post_final: mask the octets past LENGTH, the CRC tail, the FCS check
+    ld  g1, [a3+FO_LENGTH];
+    ld  g2, [a3+FO_SEED];
+    ld  g3, [a3+FO_SERVICE];
+    mv  a0, _wifi_dec_out;
+    mv  g4, 1;
+    mv  g6, g1;
+    sl  g5, g1, 30;
+    add g6, 3;
+    sr  g5, g5, 27;                 // (L & 3) << 3
+    sr  g6, g6, 2;
+    st  [a7+RS_SEED], g2;
+    sub g6, 1;
+    st  [a7+RS_SERVICE], g3;
+    sl  g6, g6, 1;                  // half-word offset of word nwp - 1
+#if FD_RING
+    and g2, g6, 126;
+    cmp g6, 128;
+    or  g2, 128;
+    mv.lo g2, g6;                   // 2 M(nwp - 1)
+    sl  g4, g4, g5;
+    ld  g7, [a0+g2];
+    cmp g5, 0;
+    sub g4, 1;
+    sub g1, 4;
+    and.ne g7, g7, g4;              // (the flags of cmp g5, 0)
+    st  [a0+g2], g7;
+#else
+    sl  g4, g4, g5;
+    ld  g7, [a0+g6];
+    cmp g5, 0;
+    sub g4, 1;
+    sub g1, 4;
+    and.ne g7, g7, g4;              // (the flags of cmp g5, 0)
+    st  [a0+g6], g7;
+#endif
+    cmp g1, 0;
+    sl  g5, g1, 30;
+    jmp.lt fe_ok;                   // LENGTH < 4
+    sr  g5, g5, 30;                 // k = (L - 4) & 3
+    sr  g1, g1, 2;                  // w
+    sl  g1, g1, 1;
+    ld  g0, [a3+FO_CRC];
+#if FD_RING
+    and g6, g1, 126;
+    cmp g1, 128;
+    or  g6, 128;
+    mv.lo g6, g1;                   // 2 M(w)
+    mv  a1, CRC_TT;
+    ld  g1, [a0+g6];
+#else
+    mv  g6, g1;
+    ld  g1, [a0+g1];
+    mv  a1, CRC_TT;
+#endif
+#ifdef WIFI_DEC_CRC_NIBBLE
+    // the CRC tail: the k octets of v = out[w] into the CRC register, then 2 k nibble steps on the nibble table (exact:
+    // the octets ride along in the bits the later steps consume, as in CRC_WORD; 1..3 octets per frame)
+    cmp g5, 0;
+    sl  g2, g5, 3;                  // 8 k
+    jmp.eq fe_nt;
+    mv  g3, 1;
+    sl  g7, g5, 1;                  // 2 k
+    sl  g3, g3, g2;
+    sub g3, 1;                      // (1 << 8 k) - 1
+    and g3, g3, g1;
+    set.loop g7, FN_B, FN_E;
+    xor g0, g0, g3;
+FN_B:
+    and g3, g0, 15;                 loop_begin;
+    ld.x2 g3, [a1+g3];
+    sr  g0, g0, 4;
+    nop;
+    nop;
+FN_E:
+    xor g0, g0, g3;                 loop_end;
+#else
+    mv  g2, g5;
+    nop;
+fe_ct:                              // the CRC tail: k octets of v = out[w] into the CRC register (wifi_dec_crc_tail)
+    cmp g2, 0;
+    xor g3, g0, g1;
+    jmp.eq fe_nt;
+    sl  g3, g3, 24;
+    sr  g3, g3, 24;                 // (c ^ v) & 0xFF
+    ld.x2 g3, [a1+g3];
+    sub g2, 1;
+    sr  g0, g0, 8;
+    sr  g1, g1, 8;
+    jmp fe_ct;
+    xor g0, g0, g3;
+    nop;
+#endif
+fe_nt:
+    not g0, g0;                     // crc
+    ld  g1, [a0+g6];                // fcs (k = 0)
+    add g6, 2;
+#if FD_RING
+    and g3, g6, 256;
+    sr  g3, g3, 1;
+    sub g6, g6, g3;                 // 2 M(w + 1): word 128 -> 64
+    sl  g5, g5, 3;                  // 8 k  (an op between the index and the load)
+    ld  g2, [a0+g6];                // the next word
+#else
+    ld  g2, [a0+g6];                // the next word
+    sl  g5, g5, 3;                  // 8 k
+#endif
+    mv  g3, 32;
+    sub g3, g3, g5;
+    sr  g4, g1, g5;
+    cmp g5, 0;
+    sl  g2, g2, g3;
+    or  g4, g4, g2;
+    mv.ne g1, g4;
+    st  [a7+RS_CRC], g0;
+    cmp g0, g1;
+    mv  g2, 0;
+    mv  g3, 1;
+    mv.eq g2, g3;
+    st  [a7+RS_FCSRX], g1;
+    st  [a7+RS_FCSOK], g2;
+#endif
+fe_ok:
+    mv  g3, 0;
+fe_out:                             // g3 = status
+    ld  g1, [a3+FO_FECU_TO];
+    st  [a3+FO_STATUS], g3;
+    mv  g0, g3;          rts;
+    st  [a7+RS_STATUS], g3;
+    st  [a7+RS_TO], g1;             // (4 cycles after its load: the first packet is a pair)
+    .size _wifi_dec_frame_end, . - _wifi_dec_frame_end
+
+#if WIFI_DEC_INPLACE
+// the PSDU ring with the SERVICE half-word's line in front and the guard words behind (one section: contiguous)
+    .section .bss
+    .align 128
+    .global _wifi_dec_out_pre
+    .type _wifi_dec_out_pre, @object
+_wifi_dec_out_pre:
+    .space 128
+    .size _wifi_dec_out_pre, 128
+    .global _wifi_dec_out
+    .type _wifi_dec_out, @object
+_wifi_dec_out:
+    .space 4 * (128 + 24)
+    .size _wifi_dec_out, 4 * (128 + 24)
+#endif
+#if WIFI_HT_AMPDU
+    .section .bss                   // (right behind _wifi_dec_out: WDEC_MH_OUT; kernels/wifi_rx copies latch G from there)
+    .global _wdec_mh
+    .type _wdec_mh, @object
+_wdec_mh:                           // the header latches: G (8 words: 0..6 an MPDU's first 28 octets, 7 junk), B the same
+    .space 64
+    .size _wdec_mh, 64
+    .data
+    .align 4
+    .global _wdec_res
+    .type _wdec_res, @object
+_wdec_res:                          // the CRC-32 register of a good MPDU padded with 4 - k zero octets (k = TK = 0..3)
+    .word 0xDEBB20E3, 0x62932081, 0x4E3D5E5C, 0x39DD08E2
+    .size _wdec_res, 16
+#endif
+#endif // WIFI_DEC_FINT_ASM

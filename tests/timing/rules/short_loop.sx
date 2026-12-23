@@ -1,0 +1,47 @@
+// Rule tests for loops with an unknown count (Timing/Trace.lean shortTraces): the count may be 1, so the
+// way over the loop may be that short. A constant count says how long it is.
+    .section .text
+    .global _t
+_t:
+    mv g0, 7;
+    mv g1, 1;
+    nop;
+    nop;
+    nop;
+    div g5, g0, g1;
+    nop;
+    set.loop g9, S1, E1;
+    nop;
+S1: E1: loop_begin; loop_end;
+    nop;
+    add g6, g5, g3;                         // expect T17-mpy-div-use:error
+    nop;
+    nop;
+    div g5, g0, g1;
+    nop;
+    set.loop 3, S2, E2;
+    nop;
+S2: E2: loop_begin; loop_end;
+    nop;
+    add g6, g5, g3;
+    set.loop g9, S3, E3;                    // two loops, both short
+    nop;
+    div g5, g0, g1;
+S3: E3: loop_begin; loop_end;
+    set.loop g8, S4, E4;
+    nop;
+S4: E4: loop_begin; loop_end;
+    add g6, g5, g3;                         // expect T17-mpy-div-use:error
+    set.loop g9, S5, E5;                    // the last time round, with a short inner loop
+    nop;
+S5: loop_begin; nop;
+    set.loop g8, S6, E6;
+    div g5, g0, g1;
+S6: E6: loop_begin; loop_end;
+    nop;
+    nop;
+E5: loop_end; nop;
+    add g6, g5, g3;                         // expect T17-mpy-div-use:error
+    rts;
+    nop;
+    nop;

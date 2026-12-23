@@ -1,0 +1,746 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// =============================================================================
+// wifi_rx_glue.sx -- the glue of the composed receiver (the front end's two hooks, the result
+// record, the counters) in hand assembly (VSPA2 scalar code). C reference: src/wifi_rx.c, built
+// instead with -DWIFI_RX_GLUE_C or -DWIFI_RX_CYCLES. Twin: python/wifi_rx_model.py. Implements
+//   wfe_sig_hook, wfe_llr_out, wifi_rx_push, wifi_rx_init, wifi_rx_clear, wifi_rx_resync
+// (wifi_rx_snapshot stays C). Data (ring, counters, frame state) is defined in wifi_rx.c; the
+// layouts are checked there against src/wifi_rx_glue.h. Size rules as kernels/wifi_fe/src/wfe_ctl.sx.
+// =============================================================================
+#include "wifi_rx_glue.h"
+#ifdef STA_TAPS
+#define _wifi_dec_push_symbol _tap_push_symbol
+#define _wifi_dec_frame_end _tap_frame_end
+#define _wifi_rx_record_hook _tap_record_hook
+#define _wfe_push _tap_wfe_push
+#endif
+#if defined(WSTA_LDIMG) || defined(WSTA_LDDESC)   // (the station image's loader build: kernels/wifi_sta/include)
+#include "wsta_ldimg.h"
+#endif
+// WIFI_DEC_TRUSTED (the station image's 64-QAM receiver, docs/HT_PRAM_PLAN.md item 1): every valid L-SIG begins the
+// frame (the decoder computes N_SYM and sets the FECU up); a LENGTH over the limit is skipped afterwards with the
+// decoder's N_SYM (no second divide); the decoder cannot fail at frame_begin (no sh_derr).
+// WFE_HT (802.11n stage 1a, docs/W19_HT1A.md): wfe_llr_out takes an HT-mixed frame's two HT-SIG symbols (the front
+// end's WS_HTS = 1) as one FECU stream, checks the CRC-8 and the fields stage 1a can take, and begins the HT DATA
+// decode as the L-SIG path would (sh_dec) -- or commits the frame's record (unsupported / CRC / length).
+#ifndef WIFI_DEC_TRUSTED
+#define WIFI_DEC_TRUSTED 0
+#endif
+#ifndef WFE_HT
+#define WFE_HT 0
+#endif
+#if WFE_HT && !(WIFI_DEC_TRUSTED && WIFI_RX_MAX_BPSC > 4)
+#error "WFE_HT needs the trusted 64-QAM receiver"
+#endif
+#if WIFI_DEC_TRUSTED && WIFI_RX_MAX_BPSC <= 4
+#error "WIFI_DEC_TRUSTED is the 64-QAM receiver's (every rate is decoded)"
+#endif
+#if WIFI_RX_GLUE_ASM
+
+#define CNT(i)  _wifi_rx_cnt + 2 * (i)
+#ifndef WRX_M4REC
+#define WRX_M4REC 0
+#endif
+#ifndef WFE_NOCNT
+#define WFE_NOCNT 0
+#endif
+#define INFO(o) _wfe_info + (o)
+
+    .section .text
+
+// ---- fecu_check: a FECU still busy after an error is wedged: sw_reset, then one throw-away
+// command with the interleaver bypassed. Clobbers g0..g7, a0.
+    .type fecu_check, @function
+fecu_check:
+    mvip g0, FR_STATUS, FM_BUSY;    // FECU_STATUS is a SLOW IP register: g0 is valid 2 packets later on silicon (the ISS
+    ld  g1, CNT(C_FECU_REC);        // delivers it after 1; kernels/wifi_dec/src/wifi_dec_fint.sx fwait, W7 bug 1)
+    mv  g2, 8;                      // FECU_CONFIG_SW_RESET_MASK
+    cmp g0, 0;
+    mv  g3, 0;
+    jmp.eq lo_ret;                  // idle
+    add g1, 1;
+    nop;
+    st  CNT(C_FECU_REC), g1;
+    mvip FR_CONFIG, g2, 8;
+    mvip FR_CONFIG, g3, 8;
+    mv  g0, _wifi_dec_llr;
+    mv  g1, _wifi_dec_out;
+    jmp _wifi_dec_fecu_bcc;
+    mv  g2, 24;
+    mv  g3, 9;                      // FECU_BYPASS_SC_MASK | FECU_BYPASS_INT_MASK
+    .size fecu_check, . - fecu_check
+
+// ---- commit: g0 = status word, g1 = decoded; the record is _wrx_rec. Writes STATUS, then SEQ
+// (the record is complete), then counts it; the image's record hook mirrors it.
+    .type commit, @function
+commit:
+    ld  g2, CNT(C_SIG_OK);
+    ld  g3, _wrx_rec;
+#ifdef WIFI_RX_RECORD_HOOK
+    mv  g4, g0;
+    mv  g0, g1;
+    add g2, 1;
+    mv  a0, g3;
+    st  [a0+2 * R_STATUS], g4;
+    jmp _wifi_rx_record_hook;       // (rec a0, decoded g0)
+    st  [a0+2 * R_SEQ], g2;
+    st  CNT(C_SIG_OK), g2;
+#else
+    nop;
+    nop;
+    add g2, 1;
+    mv  a0, g3;
+    st  [a0+2 * R_STATUS], g0;
+    st  [a0+2 * R_SEQ], g2;
+    st  CNT(C_SIG_OK), g2;   rts;
+    nop;
+    nop;
+#endif
+    .size commit, . - commit
+
+// ---------------------------------------------------------------------------------------------
+// int wfe_sig_hook(const uint32_t *llr /* a0 */, int *nbpsc /* a1 */)
+// L-SIG: decode it, start the record; a rate with N_BPSC <= WIFI_RX_MAX_BPSC and LENGTH <= MAX: begin the frame
+// and return N_SYM with its N_BPSC; else count, commit the record and return N_SYM with N_BPSC 9
+// (the front end holds off for the frame); an invalid L-SIG returns -1.
+    .global _wfe_sig_hook
+    .type _wfe_sig_hook, @function
+_wfe_sig_hook:
+    mv  g0, 9;
+    mv  g1, a1;
+    st  [a1+0], g0;
+    st  _wrx_nbp, g1;
+    mv  a1, _wrx_sig;
+// ---- inlined _wifi_dec_lsig
+    mv  g0, a0;
+    mv  a4, a1;
+    mv  g1, _wifi_dec_out;
+    jsr _wifi_dec_fecu_bcc;         // INT active, SC bypassed (SIGNAL is not scrambled)
+    mv  g2, 24;
+    mv  g3, FD_BYP_SC;
+    ld  g1, _wifi_dec_out;
+    mv  a5, _WIFI_DEC_RATE;         // RATE field -> Mbit/s, 0 for an illegal code (src/wifi_dec_tables.c)
+    mv  g5, 0;
+    cmp g0, 0;
+    sl  g1, g1, 8;
+    sr  g1, g1, 8;                  // b = out[0] & 0xFFFFFF
+    sub.ne g1, g1, g1;              // time-out: b = 0
+    sl  g3, g1, 28;
+    sl  g7, g1, 14;                 // b bits 0..17 at 14..31 (even parity over bits 0..17)
+    sr  g3, g3, 28;                 // v = RATE
+    ld.x2 g6, [a5+g3];              // the rate (FD_RATE_LO / FD_RATE_HI of the C reference as a table)
+    lfsr g5, g7;                    // g5 = 0 << 1 | the XOR of all bits of g7 (the TX bit stage's scrambler op)
+    st  [a4+LS_BITS], g1;
+    sl  g4, g1, 15;
+    sr  g4, g4, 20;                 // length = (b >> 5) & 0xFFF
+    sr  g2, g1, 18;                 // tail bits
+    st  [a4+LS_LENGTH], g4;
+    sl  g3, g1, 27;
+    xor g5, 1;                      // ok = parity even
+    sr  g3, g3, 31;                 // reserved bit 4
+    st  [a4+LS_RATE], g6;
+    or  g2, g2, g3;
+    cmp g6, 0;
+    st  [a4+LS_PARITY], g5;
+    sub.eq g5, g5, g5;              // rate 0
+    cmp g4, 0;
+    cmp g2, 0;
+    sub.eq g5, g5, g5;              // length 0  (the flags of cmp g4, 0)
+    sub.ne g5, g5, g5;              // tail / reserved bits set  (the flags of cmp g2, 0)
+    st  [a4+LS_VALID], g5;   
+    mv  g0, g5;
+// ---- end _wifi_dec_lsig
+    cmp g0, 0;
+    ld  g3, CNT(C_SIG_BAD);
+    jmp.eq sh_bad;
+    ld  g1, CNT(C_SIG_OK);
+#if WFE_NOCNT
+    ld  g2, _wfe_s + WS_T1;
+#else
+    ld  g2, INFO(WI_T1);
+#endif
+    ld  g4, INFO(WI_BASE);
+    ld  g5, _wrx_sig + LS_RATE;
+#if WFE_NOCNT
+    ld  g6, _wfe_s + WS_F;
+#else
+    ld  g6, INFO(WI_F);
+#endif
+    ld  g7, INFO(WI_EY);
+    sl  g1, g1, 32 - WIFI_RX_RING_LOG2;
+    sr  g1, g1, 27 - WIFI_RX_RING_LOG2;   // (sig_ok & (RECS - 1)) * 32 half-words
+    mv  g0, _wifi_rx_ring;
+    add g0, g0, g1;
+    sub g2, 192;
+    st  _wrx_rec, g0;
+    mv  a0, g0;
+    add g2, g2, g4;                 // START = t1 - 192 + base
+    ld  g4, _wrx_sig + LS_BITS;
+    sl  g3, g5, 24;
+    mv  g1, 0;
+    st  [a0+2 * R_SEQ], g1;
+    st  [a0+2 * R_START], g2;
+    st  [a0+2 * R_CFO], g6;
+    st  [a0+2 * R_LEVEL], g7;
+    or  g3, g3, g4;                 // SIG = bits | rate << 24
+    st  [a0+2 * R_SIG], g3;
+    add a0, 2 * R_CRC;
+    set.loop 10, 1;
+    ld  g4, _wrx_sig + LS_LENGTH;
+    st  [a0]+2, g1;                                         loop_begin; loop_end;
+#if WIFI_DEC_TRUSTED
+    // every rate is decoded; a LENGTH over the limit is skipped with the decoder's N_SYM
+    mv  g0, g5;
+    ld  g2, CNT(C_DEC_FLAGS);       // (the decoder reads it five ops later)
+    mv  g1, g4;
+sh_dec:                             // (WFE_HT: from ht_sig with g0 = N_DBPS, g1 = HT LENGTH, g2 = flags, g3 = MCS)
+    jsr _wifi_dec_frame_begin;      // (f, rate, length, flags, SIGNAL word g3: its RATE field)
+    mv  a0, _wrx_frm;
+    nop;
+#if WIFI_HT_AMPDU
+    ld  g6, WIFI_DEC_PSLOT;         // (stage 2: the limit is the host's PSDU slot, 2 KB << s; ht_sig checked HT LENGTH)
+#endif
+    ld  g4, _wrx_sig + LS_LENGTH;
+    ld  g1, _wrx_nbp;
+    ld  g5, _wrx_sig + LS_RATE;
+    ld  g2, _wrx_sig + LS_BITS;
+#if WIFI_HT_AMPDU
+    mv  g7, FD_MAX_PSDU;
+    sl  g6, g7, g6;
+#else
+    mv  g6, FD_MAX_PSDU;
+#endif
+    cmp g4, g6;
+    mv  g7, WRX_ST_LENGTH_;
+    jmp.hi sh_skip;                 // LENGTH > MAX
+    ld  g0, _wrx_frm + FO_N_SYM;
+    mv  a0, g1;
+#else
+    // decoded: every rate with N_BPSC <= WIFI_RX_MAX_BPSC, read off the RATE field (g3 bits 3..0, R1 = bit 0):
+    // BPSK / QPSK have R2 (bit 1) set, 64-QAM has R1 = R2 = 0
+    mv  g7, WRX_ST_RATE_;
+    sl  g2, g3, 30;                 // R2 (BPSK, QPSK) at bit 31; R2 R1 = 0 only for 64-QAM
+    cmp g2, 0;
+    mv  g6, FD_MAX_PSDU;
+#if WIFI_RX_MAX_BPSC < 4
+    jmp.ge sh_skip;                 // 16-QAM / 64-QAM
+#elif WIFI_RX_MAX_BPSC < 6
+    jmp.eq sh_skip;                 // 64-QAM
+#else
+    nop;
+#endif
+    cmp g4, g6;                     // LENGTH > MAX  (the jump's slots: they must not touch g7)
+    mv  g0, g5;
+    mv  g7, WRX_ST_LENGTH_;
+    jmp.hi sh_skip;
+    ld  g2, CNT(C_DEC_FLAGS);       // (the decoder reads it five ops later)
+    mv  g1, g4;
+    jsr _wifi_dec_frame_begin;      // (f, rate, length, flags, SIGNAL word g3: its RATE field)
+    mv  a0, _wrx_frm;
+    nop;
+    ld  g1, _wrx_nbp;
+    ld  g5, _wrx_sig + LS_RATE;
+    ld  g2, _wrx_sig + LS_BITS;
+    cmp g0, 0;
+    sl  g7, g0, 4;
+    jmp.ne sh_derr;
+    ld  g0, _wrx_frm + FO_N_SYM;
+    mv  a0, g1;
+#endif
+    // the DATA symbols' LLR gain 2^d of this rate (include/wifi_rx_glue.h WRX_LLR_GAIN, docs/W12_LLR_GAIN.md): BPSK /
+    // QPSK lower the front end's pilot shift sp by d and raise its clip level by 2^d (WS_CLIPD = d << 10: the clip
+    // slow path stays as rare as before), 16 / 64-QAM raise its packing scale G by 2^d
+    sl  g6, g2, 29;                 // RATE bits 2..0 at 31..29
+    ld  g7, _wfe_s + WS_SP;
+    sr  g6, g6, 28;                 // 2 (RATE & 7)
+    mv  g4, WRX_LLR_GAIN;
+#if WFE_QAM
+    ld  g3, _wfe_s + WS_KAP;
+#endif
+    sr  g4, g4, g6;
+    and g2, g2, 3;
+    and g4, 3;                      // d
+    xor g2, 3;                      // m (FECU modulation: BPSK 0 .. 64-QAM 3)
+#if WFE_QAM
+    cmp g2, 1;                      // m <= 1: BPSK / QPSK
+#if WFE_QAM64
+    sl  g6, g4, 10;                 // clip level increment d << 10 (F16 exponent field)
+    sub.ls g7, g7, g4;              // sp - d
+    sub.hi g3, g3, g4;              // 16 / 64-QAM: E_T - d (qkap runs after this hook: G 2^d)
+#else
+    sl  g6, g4, 26;                 // d at G's F16 exponent field (WS_KAP bits 30..26)
+    sub.ls g7, g7, g4;              // sp - d
+    add.hi g3, g3, g6;              // 16-QAM: G 2^d (qkap ran before this hook)
+    sl  g6, g4, 10;                 // clip level increment d << 10 (F16 exponent field)
+#endif
+    sub.hi g6, g6, g6;              // 16 / 64-QAM: 0 (their clip is on Q at the x1 level)
+    st  _wfe_s + WS_KAP, g3;
+#else
+    sub g7, g7, g4;                 // sp - d
+    sl  g6, g4, 10;                 // clip level increment d << 10 (F16 exponent field)
+#endif
+    st  _wfe_s + WS_SP, g7;
+    st  _wfe_s + WS_CLIPD, g6;      // (the front end sets it back to 0 at the frame end)
+#if WFE_HT
+    st  _wfe_s + WS_GD, g4;         // d (an HT frame's HT-LTF unit takes it off its E_T; 0 again at the frame end)
+#endif
+#if WIFI_RX_MAX_BPSC > 4
+    sl  g2, g2, 1;
+    cmp g2, 0;
+    mv  g7, 1;
+    mv.eq g2, g7;                   // N_BPSC = m ? 2 m : 1
+#elif WIFI_RX_MAX_BPSC > 2
+    mv  g3, 1;
+    sl  g2, g3, g2;                 // N_BPSC = 1 << m (BPSK, QPSK, 16-QAM: 64-QAM was skipped above)
+#else
+    add g2, 1;                      // N_BPSC = m + 1 (BPSK, QPSK)
+#endif
+#ifdef WIFI_RX_SIG_HOOK
+    jmp _wifi_rx_sig_hook;          // tail call: int wifi_rx_sig_hook(int n_sym /* g0 */) returns n_sym
+#else
+    rts;
+#endif
+    st  [a0+0], g2;
+    st  _wifi_rx_active, g5;
+sh_bad:                             // invalid L-SIG: count, FECU check, -1
+    jsr fecu_check;
+    add g3, 1;
+    st  CNT(C_SIG_BAD), g3;
+lo_ret:                             // (also the plain return of fecu_check and wfe_llr_out: their callers
+    rts;                            // reload g0 and g7, which the two delay slots here write)
+    mv  g0, -1;                     // (the second delay slot is sh_derr's first op: harmless)
+#if WIFI_DEC_TRUSTED
+sh_skip:                            // g7 = status (LENGTH), g0 = N_SYM (the decoder's)
+    sl  g2, g7, 28;
+    mv  g3, CNT(6);
+    sr  g2, g2, 27;                 // (st & 15) * 2: counter 6 + st
+    mv  g4, g0;
+    add g3, g3, g2;
+    mv  a0, g3;
+    ld  g3, [a0+0];
+    sl  g0, g4, 16;
+    mv  g1, 0;
+    nop;
+    add g3, 1;
+    st  [a0+0], g3;
+#else
+sh_derr:
+    or  g7, WRX_ST_DECERR_;
+sh_skip:                            // g7 = status (RATE / LENGTH / DECERR | code << 4)
+    ld  g1, _wrx_sig + LS_LENGTH;
+    ld  g0, _wrx_sig + LS_RATE;
+    sl  g2, g7, 28;
+    mv  g3, CNT(6);
+    sr  g2, g2, 27;                 // (st & 15) * 2: counter 6 + st
+    sl  g1, g1, 3;
+    sl  g0, g0, 2;                  // N_DBPS = 4 rate
+    add g1, 21;                     // n - 1 = 21 + 8 LENGTH
+    add g1, g1, g0;
+    // N_SYM = ceil(n / N_DBPS) = (n + N_DBPS - 1) / N_DBPS (an exact integer divide: wifi_dec_nsym, inline;
+    // the divide's latency holds the counter update)
+    div g4, g1, g0;
+    add g3, g3, g2;
+    mv  a0, g3;
+    ld  g3, [a0+0];
+    mv  g1, 0;
+    nop;
+    nop;
+    add g3, 1;
+    st  [a0+0], g3;
+    sl  g0, g4, 16;
+#endif
+    jsr commit;
+    or  g0, g0, g7;
+    st  _wrx_st, g4;                // keep N_SYM
+    ld  g0, _wrx_st;
+#ifdef WIFI_RX_SIG_HOOK
+    jmp _wifi_rx_sig_hook;          // skipped frame: the medium is busy for N_SYM symbols all the same
+#else
+    rts;
+#endif
+    nop;
+    nop;
+    .size _wfe_sig_hook, . - _wfe_sig_hook
+
+// ---------------------------------------------------------------------------------------------
+// void wfe_llr_out(int m /* g0 */, const uint32_t *llr /* a0 */, unsigned n /* g1 */)
+// m >= 1: DATA symbol m-1 to the decoder; after the last one the frame end.
+    .global _wfe_llr_out
+    .type _wfe_llr_out, @function
+_wfe_llr_out:
+#if FD_RING
+// (the long-frame build: not the last symbol -> tail call into the decoder; -8 B)
+#if WFE_HT
+    ld  g2, _wfe_s + WS_HTS;
+    ld  g1, _wrx_frm + FO_N_SYM;
+    cmp g0, 0;
+    mv  a1, a0;
+    jmp.eq lo_ret;                  // m = 0: the L-SIG (taken by the hook)
+    cmp g2, 1;                      // (taken path: harmless)
+    mv  a0, _wrx_frm;
+    jmp.eq ht_sig;                  // an HT-SIG symbol (the front end gathered its imaginary halves)
+#else
+    ld  g1, _wrx_frm + FO_N_SYM;
+    cmp g0, 0;
+    mv  a1, a0;
+    jmp.eq lo_ret;                  // m = 0: the L-SIG (taken by the hook)
+#endif
+    cmp g0, g1;                     // (taken path: harmless)
+    mv  a0, _wrx_frm;
+    jmp.ne _wifi_dec_push_symbol;   // not the last DATA symbol: tail call
+    nop;
+    nop;
+    jsr _wifi_dec_push_symbol;
+    nop;
+    nop;
+    // frame end: FECU result, PSDU, FCS, record
+    mv  a0, _wrx_frm;
+    mv  a1, _wrx_res;
+    jsr _wifi_dec_frame_end;
+    sub g2, g2, g2;
+    st  _wifi_rx_active, g2;
+#else
+    cmp g0, 0;
+    mv  a1, a0;
+    jmp.eq lo_ret;
+    st  _wrx_st, g0;
+    mv  a0, _wrx_frm;
+    jsr _wifi_dec_push_symbol;
+    nop;
+    nop;
+    ld  g0, _wrx_st;
+    ld  g1, _wrx_frm + FO_N_SYM;
+    sub g2, g2, g2;
+    mv  a0, _wrx_frm;
+    mv  a1, _wrx_res;
+    cmp g0, g1;
+    nop;
+    jmp.ne lo_ret;
+    nop;
+    nop;
+    // frame end: FECU result, PSDU, FCS, record
+    jsr _wifi_dec_frame_end;
+    st  _wifi_rx_active, g2;
+    nop;
+#endif
+    ld  g1, _wrx_frm + FO_N_SYM;
+    cmp g0, 0;
+    ld  g2, _wrx_rec;
+    jmp.ne fd_err;
+    sl  g1, g1, 16;
+#if WRX_M4REC
+// (M4REC draft, linked only) the record carries no copy of the PSDU's first 32 octets (the M4 / host read them in the
+// PSDU log; the MAC reads wifi_dec_out) and the FCS / decoder-error counts are the M4's (from the record stream)
+    ld  g3, _wrx_res + RS_CRC;
+    ld  g4, _wrx_res + RS_FCSRX;
+    ld  g0, _wrx_res + RS_FCSOK;
+    mv  a0, g2;
+    mv  g5, WRX_FCS_OK_;
+    mv  g6, g1;
+    st  [a0+2 * R_CRC], g3;
+    st  [a0+2 * R_FCS], g4;
+    cmp g0, 0;
+    mv  g1, 1;                      // decoded
+    or.ne g6, g6, g5;
+    jmp commit;
+    mv  g0, g6;
+    nop;
+#else
+    st  _wrx_st, g1;
+    ld  g3, _wrx_res + RS_CRC;
+    ld  g4, _wrx_res + RS_FCSRX;
+    ld  g5, _wrx_frm + FO_LENGTH;
+#if defined(WIFI_HT_AMPDU) && WIFI_HT_AMPDU
+    // (HT stage 2: an A-MPDU with a good MPDU's header in latch G -- the decoder's FO_OKF bit 1 -- records that header's
+    // 28 octets, the MAC's frame; otherwise the PSDU's first 32 octets)
+    ld  g6, _wrx_frm + FO_OKF;
+    mv  g0, _wifi_dec_out;
+    mv  a0, g2;
+    st  [a0+2 * R_CRC], g3;
+    st  [a0+2 * R_FCS], g4;
+    btst g6, 1;
+    mv  g6, 8;
+    add.ne g0, WDEC_MH_OUT;         // (latch G = _wdec_mh, in the decoder's .bss block behind the ring)
+    sub.ne g6, 1;                   // 7 words
+    mv  a1, g0;
+    add g5, 3;
+    sr  g5, g5, 2;
+    cmp g5, g6;
+#else
+    mv  a1, _wifi_dec_out;
+    mv  a0, g2;
+    st  [a0+2 * R_CRC], g3;
+    st  [a0+2 * R_FCS], g4;
+    add g5, 3;
+    sr  g5, g5, 2;
+    mv  g6, 8;
+    cmp g5, g6;
+#endif
+    add a0, 2 * R_PSDU;
+    mv.hi g5, g6;                   // min((length + 3) / 4, 8) words
+fd_cp:
+    ld  g6, [a1]+2;
+    sub.ucc g5, 1;
+    ld  g0, _wrx_res + RS_FCSOK;    // (in the flag gap of the jump: loaded on every pass)
+    jmp.ne fd_cp;
+    st  [a0]+2, g6;
+    ld  g2, CNT(C_FCS_OK);
+    ld  g3, CNT(C_FCS_BAD);
+    ld  g6, _wrx_st;
+    mv  g4, 1;
+    mv  g5, WRX_FCS_OK_;
+    cmp g0, 0;
+    mv  g1, 1;                      // decoded
+    add.ne g2, g2, g4;              // FCS ok
+    add.eq g3, g3, g4;              // FCS bad
+    or.ne g6, g6, g5;
+    st  CNT(C_FCS_OK), g2;
+    jmp commit;
+    st  CNT(C_FCS_BAD), g3;
+    mv  g0, g6;
+#endif
+fd_err:                             // decoder error: no PSDU
+#if WRX_M4REC
+    sl  g0, g0, 4;
+    or  g0, WRX_ST_DECERR_;
+    or  g0, g0, g1;
+    jsr fecu_check;
+    st  _wrx_st, g0;
+    nop;
+#else
+    ld  g2, CNT(C_DEC_ERR);
+    sl  g0, g0, 4;
+    or  g0, WRX_ST_DECERR_;
+    or  g0, g0, g1;
+    st  _wrx_st, g0;
+    add g2, 1;
+    jsr fecu_check;
+    st  CNT(C_DEC_ERR), g2;
+    nop;
+#endif
+    ld  g0, _wrx_st;
+    jmp commit;
+    mv  g1, 0;
+    nop;
+    .size _wfe_llr_out, . - _wfe_llr_out
+
+#if WFE_HT
+// ---- ht_sig (wfe_llr_out, WS_HTS = 1): g0 = m (1, 2), a1 = the symbol's LLRs (the imaginary halves: QBPSK). The two
+// HT-SIG symbols are one FECU stream (BPSK 1/2, the legacy interleaver, not scrambled, 24 bits per command; the first
+// command writes nothing: the stream lags 384 bits): HT-SIG1 at m = 1, HT-SIG2 (LAST) at m = 2, then the 48 bits at
+// wifi_dec_out: word 0 = HT-SIG1 | HT-SIG2 bits 0..7 << 24, half-word 2 = HT-SIG2 bits 8..23. CRC-8 (19.3.9.4.4,
+// x^8 + x^2 + x + 1, preset ones, complemented, c7 first) reflected: X = word 0 ^ 0xFF through 32 steps, then the
+// 10 bits HT-SIG2 8, 9 and the CRC: X = 0xCF exactly when the CRC is right. Stage 1a takes MCS 0..7 at 20 MHz, long GI,
+// BCC, no STBC, no aggregation, no extension streams, 1 <= HT LENGTH <= FD_MAX_PSDU; then the decode as the L-SIG's
+// (sh_dec: row = MCS, N_DBPS, the RATE code of the MCS's non-HT reference rate for the LLR gain and the station's ACK
+// rate). Otherwise the record is committed now (DECERR: CRC / tail / FECU time-out; RATE: unsupported; LENGTH) and the
+// front end holds off to the end the L-SIG gave (WS_MSYM = N_SYM).
+ht_sig:
+    cmp g0, 2;
+    mv  g0, a1;
+    mv  g1, _wifi_dec_out;
+    mv  g2, 24;
+    jmp.ne _wifi_dec_fecu_bccx;     // HT-SIG1: the stream's first command (and its registers), the bounded wait
+    mv  g3, FD_BYP_SC;              // (INT on, SC bypassed)
+    mv  g4, FD_CTRL_QUEUE | FD_CTRL_FIRST | FD_CTRL_2LAST;
+    jsr _wifi_dec_fecu_cmd;         // HT-SIG2: the last command (src a1), the wait -> g0 = 1 on a time-out
+    mv  g3, FD_CTRL_QUEUE | FD_CTRL_LAST;
+    mv  g7, 0xE0;                   // (the reflected CRC-8 polynomial)
+    ld  g6, _wifi_dec_out;
+    ld  g4, _wifi_dec_out;
+    ld  g5, _wifi_dec_out + 2;
+#if WIFI_HT_AMPDU
+    mvD g1, 0xF00000F8;             // (below) MCS bits 3..6, 40 MHz; STBC, LDPC, short GI (stage 2: aggregation taken)
+#else
+    mvD g1, 0xF80000F8;             // (below) MCS bits 3..6, 40 MHz; aggregation, STBC, LDPC, short GI
+#endif
+    set.loop 10, 3;
+    xor g4, 255;
+    btst g4, 0;                                             loop_begin;
+    sr  g4, g4, 1;
+    xor.ne g4, g4, g7;                                      loop_end;
+    set.loop 32, 3;
+    sl  g2, g5, 22;                 // HT-SIG2 bits 8, 9 and the CRC (stream bits 32..41) at bits 22..31: where the 10
+    xor g4, g4, g2;                 // steps have moved bit 32 of the stream
+    btst g4, 0;                                             loop_begin;
+    sr  g4, g4, 1;
+    xor.ne g4, g4, g7;                                      loop_end;
+    sl  g3, g5, 16;
+    sr  g3, g3, 26;                 // the tail (stream bits 42..47)
+    xor g4, 0xCF;                   // 0: the CRC is right
+    or  g3, g3, g4;
+    or  g3, g3, g0;                 // (and no FECU time-out)
+    and g1, g1, g6;
+    sl  g2, g5, 30;                 // N_ESS
+    or  g1, g1, g2;
+    sl  g4, g6, 8;
+    sr  g4, g4, 16;                 // HT LENGTH
+    mv  g2, g4;
+    mv  g7, 0;
+    sub g2, 1;
+#if WIFI_HT_AMPDU
+    cmp g2, 0xFFFE;                 // (stage 2: HT LENGTH 0 here; the host's PSDU slot, 2 KB << s, is sh_dec's limit)
+#else
+    cmp g2, FD_MAX_PSDU - 1;
+#endif
+    mv  g0, WRX_ST_LENGTH_;
+    mv.hi g7, g0;                   // HT LENGTH 0 or > MAX
+    cmp g1, 0;
+    mv  g0, WRX_ST_RATE_;
+    mv.ne g7, g0;                   // not stage 1a
+    cmp g3, 0;
+    mv  g0, WRX_ST_DECERR_;
+    mv.ne g7, g0;                   // CRC / tail / time-out
+    cmp g7, 0;
+    sl  g3, g6, 29;
+    jmp.ne ht_rej;
+    sr  g3, g3, 29;                 // MCS (the decoder's row)
+    mv  a5, _WIFI_DEC_HT;           // per MCS: N_DBPS | the reference rate's RATE field << 9 | its Mbit/s << 16
+    ld.x2 g5, [a5+g3];
+    ld  g1, _wrx_rec;
+#if WIFI_HT_AMPDU
+    sr  g7, g6, 24;
+    and g7, 8;                      // HT-SIG2 bit 3 (aggregation) = WIFI_DEC_F_AGG (bit 3 of the decoder's flags)
+    mv  a5, g7;
+#endif
+    sl  g6, g4, 5;
+    mv  g7, 0x80;
+    or  g7, g7, g3;
+    sr  g0, g5, 16;                 // the reference rate, Mbit/s
+    sl  g2, g5, 19;
+    sl  g5, g5, 23;
+    sr  g2, g2, 28;                 // its RATE field
+    sr  g5, g5, 23;                 // N_DBPS
+    st  _wrx_sig + LS_BITS, g2;
+    st  _wrx_sig + LS_LENGTH, g4;
+    st  _wrx_sig + LS_RATE, g0;
+    sl  g7, g7, 24;
+    or  g6, g6, g2;
+    mv  a0, g1;
+    or  g6, g6, g7;                 // the record's SIG: RATE code | HT LENGTH << 5 | (0x80 | MCS) << 24
+    mv  g7, 3;
+    st  [a0+2 * R_SIG], g6;
+    st  _wfe_s + WS_MSYM, g7;       // the front end takes symbol 4 next (the HT-STF is skipped)
+    mv  g7, 2;
+    st  _wfe_s + WS_HTS, g7;
+    ld  g2, CNT(C_DEC_FLAGS);
+#if WIFI_HT_AMPDU
+    mv  g6, a5;
+    mv  g1, g4;
+    jmp sh_dec;                     // the decode (row g3 = MCS, N_DBPS g0, LENGTH g1, flags g2 | F_AGG)
+    mv  g0, g5;
+    or  g2, g2, g6;                 // (4 ops after its load)
+#else
+    jmp sh_dec;                     // the decode (row g3 = MCS, N_DBPS g0, LENGTH g1, flags g2)
+    mv  g1, g4;
+    mv  g0, g5;
+#endif
+ht_rej:                             // g7 = status: the record now (as a skipped L-SIG's: sh_skip), the frame runs out
+    ld  g0, _wrx_frm + FO_N_SYM;    // undecoded: sh_skip's N_SYM, the L-SIG's
+    mv  g1, 3;
+    sub g2, g2, g2;
+    st  _wfe_s + WS_HTS, g1;
+    st  _wifi_rx_active, g2;
+    jmp sh_skip;
+    st  _wfe_s + WS_MSYM, g0;       // the front end: the frame's symbols are done (it holds off to the L-SIG's end)
+    nop;
+#endif
+// ---------------------------------------------------------------------------------------------
+// void wifi_rx_push(const uint32_t *chunk /* a0 */)
+    .global _wifi_rx_push
+    .type _wifi_rx_push, @function
+_wifi_rx_push:
+#if WRX_CARRY
+    ld  g0, CNT(C_CHUNKS);
+    ld  g2, _wrt_left;              // what the previous push (and the DSSS receiver after it) left of its budget
+    ld  g1, _wrx_budget;
+    mv  g3, WRX_CARRY;
+    add g0, 1;
+    cmp g2, g3;
+    sub g4, g4, g4;
+    mv.gt g2, g3;                   // carry = min(left, WRX_CARRY) ...
+    cmp g2, 0;
+    st  CNT(C_CHUNKS), g0;
+    mv.lt g2, g4;                   // ... and >= 0
+    jmp _wfe_push;
+    add g1, g1, g2;
+    st  _wrt_left, g1;              // this segment's work budget (both receivers)
+#else
+    ld  g0, CNT(C_CHUNKS);
+    ld  g1, _wrx_budget;
+    nop;
+    nop;
+    add g0, 1;
+    st  _wrt_left, g1;              // this segment's work budget (both receivers)
+    jmp _wfe_push;
+    st  CNT(C_CHUNKS), g0;
+    nop;
+#endif
+    .size _wifi_rx_push, . - _wifi_rx_push
+
+// void wifi_rx_clear(void): result ring and counters to 0 (dec_flags kept)
+    .global _wifi_rx_clear
+    .type _wifi_rx_clear, @function
+_wifi_rx_clear:
+    ld  g1, CNT(C_DEC_FLAGS);
+    mv  g0, 0;
+    set.loop WIFI_RX_RING_WORDS_, 1;
+    mv  a0, _wifi_rx_ring;          // (the op between set.loop and loop_begin)
+    st  [a0]+2, g0;                                         loop_begin; loop_end;
+    set.loop WIFI_RX_CNT_WORDS_, 1;
+    mv  a0, _wifi_rx_cnt;
+    st  [a0]+2, g0;                                         loop_begin; loop_end;
+    st  CNT(C_DEC_FLAGS), g1;  rts;
+    nop;
+    nop;
+    .size _wifi_rx_clear, . - _wifi_rx_clear
+
+// void wifi_rx_init(uint32_t dec_flags /* g0 */): wifi_rx_clear inline (the image links only this entry)
+#if WSTA_LDDESC
+// (the station's DMEM image, kernels/wifi_sta/include/wsta_ldimg.h: what wifi_rx_init writes; the dec_flags word is the
+// caller's, kernels/wifi_sta/src/wsta_ldimg.sx; the two FECU register writes stay in the pump's rx_restart)
+    LDI rx1, Z, _wifi_rx_ring, 0, WIFI_RX_RING_WORDS_
+    LDI rx2, Z, _wifi_rx_cnt, 0, WIFI_RX_CNT_WORDS_
+    LDI rx3, K, _wrx_budget, 0, WRX_BUDGET
+    LDI rx4, K, _wifi_rx_active, 0, 0
+#endif
+#if !WSTA_LDIMG                     // (the station image with the loader's DMEM image: no wifi_rx_init)
+    .global _wifi_rx_init
+    .type _wifi_rx_init, @function
+_wifi_rx_init:
+    mv  g1, 0;
+    mv  g2, WRX_BUDGET;
+    set.loop WIFI_RX_RING_WORDS_, 1;
+    mv  a0, _wifi_rx_ring;
+    st  [a0]+2, g1;                                         loop_begin; loop_end;
+    set.loop WIFI_RX_CNT_WORDS_, 1;
+    mv  a0, _wifi_rx_cnt;
+    st  [a0]+2, g1;                                         loop_begin; loop_end;
+    st  CNT(C_DEC_FLAGS), g0;
+    st  _wrx_budget, g2;
+    st  _wifi_rx_active, g1;
+    mv  g0, FM_CLR_PEND;
+    mv  g1, FM_START_ERR;
+    jmp _wfe_init;
+    mvip FR_CONFIG, g0, g0;         // wifi_dec_init() inline: clear pending, clear start error
+    mvip FR_STATUS, g1, g1;
+    .size _wifi_rx_init, . - _wifi_rx_init
+#endif
+
+// void wifi_rx_resync(void): drop the frame in progress, restart the front end at the next chunk
+// (detection counts kept; START stays the number of samples pushed since wifi_rx_init)
+    .global _wifi_rx_resync
+    .type _wifi_rx_resync, @function
+_wifi_rx_resync:
+    ld  g2, CNT(C_CHUNKS);
+    sub g0, g0, g0;
+    st  _wifi_rx_active, g0;
+    jsr fecu_check;                 // (it reads neither the flag nor the base)
+    sl  g2, g2, 7;
+    st  INFO(WI_BASE), g2;
+    jmp _wfe_reinit;                // the front end's state block only: the packet info keeps its counts
+    nop;
+    nop;
+    .size _wifi_rx_resync, . - _wifi_rx_resync
+
+#endif // WIFI_RX_GLUE_ASM

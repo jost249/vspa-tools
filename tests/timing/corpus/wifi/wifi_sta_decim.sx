@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// wifi_sta_decim.sx -- the /4 decimation of one completed ADC segment (data in src/wifi_sta_path.c; C reference:
+// firmware/wifi_rx/src/wifi_rx_path.c wrx_segment). 512 samples at 80 MSps in wr_ring -> 2 x decimator_2x_x32hf
+// (vendor kernel) -> 128 samples at 20 MSps in wr_out. Stage 1 reads the ring circularly (31 samples of history
+// from the previous segment), stage 2 its own two-half buffer wrx_s1.
+    .section .text
+
+// void wsp_decim(const uint32_t *seg /* a0 */): seg = the completed segment in wr_ring. Clobbers g0..g4, a0..a8 only
+// (the vendor kernel uses g0..g3): the pump keeps P_RX_ON in g5 across it. Two entries: _wsp_decim (C callers: the
+// ISS harness's bench_decim) jumps there with wrx_half loaded in its slot; the pump calls _wsp_decim_p with g2 = wrx_half loaded
+// in its call's delay slot. Each is its own function: the image (no C caller) drops the first.
+    .global _wsp_decim
+    .type _wsp_decim, @function
+_wsp_decim:
+    jmp _wsp_decim_p;               // (a jump: the linker keeps _wsp_decim_p only if it is referenced)
+    ld g2, _wrx_half;
+    nop;
+    .size _wsp_decim, . - _wsp_decim
+    .global _wsp_decim_p
+    .type _wsp_decim_p, @function
+_wsp_decim_p:                       // (g2 = wrx_half: loaded in the caller's delay slot)
+    mv g3, _wrx_s1;
+    mv g0, 5 * 512 * 2;             // the ring (halfwords)
+    mv g1, 8;                       // 256 samples
+    add g4, g3, g2;                 // stage 1's output = stage 2's input (g4 survives the vendor kernel)
+    xor g2, 512;
+    st _wrx_half, g2;
+    jsr _decimator_2x_x32hf;        // (in a0, out a1, circular base a2, its size g0, output lines g1): g0..g3 only
+    mv a1, g4;
+    mv a2, _wr_ring;
+    mv a0, g4;
+    mv a1, _wr_out;
+    mv a2, _wrx_s1;
+    mv g0, 512 * 2;
+    jmp _decimator_2x_x32hf;
+    mv g1, 4;                       // 128 samples
+    nop;
+    .size _wsp_decim_p, . - _wsp_decim_p
+
+// void wsp_decim_reset(void): history cleared (stream start)
+    .global _wsp_decim_reset
+    .type _wsp_decim_reset, @function
+_wsp_decim_reset:
+    mv a0, _wrx_s1;
+    mv g0, 512;
+    set.loop g0, 1;
+    mv g1, 0;
+    st [a0]+2, g1;                                          loop_begin; loop_end;
+    st _wrx_half, g1;
+    rts;
+    nop;
+    nop;
+    .size _wsp_decim_reset, . - _wsp_decim_reset

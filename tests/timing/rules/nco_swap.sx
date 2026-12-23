@@ -1,0 +1,28 @@
+// Rule tests for T14-nco-swap (docs/RULES.md): `mv nco_phase, gX` is an exchange; gX holds the
+// old phase look-ahead from the next bundle on. A read of gX before it is written again is
+// reported; a fresh copy (`mv g5, g0; mv nco_phase, g5`) or a rewrite of gX first is not.
+    .section .text
+    .global _t
+_t:
+    set.nco normal, 1, 0;
+    mv g0, 0;
+    mv g7, 8;
+    set.loop g7, 5;
+    nop;
+    mv nco_phase, g0; loop_begin;
+    add g1, g0, 16;         // expect T14-nco-swap
+    add g0, g0, 32;
+    nop;
+    mv g5, g1; loop_end;
+    nop;
+    mv nco_phase, g5;
+    mv g5, 7;
+    add g6, g5, 1;
+    mv nco_phase, g4;
+    nop;
+    nop;
+    mv g4, nco_phase;
+    add g6, g4, 1;
+    rts;
+    nop;
+    nop;

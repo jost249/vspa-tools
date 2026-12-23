@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// wifi_cordic_asm -- the shared looped CORDIC (include/wifi_cordic.h) in hand assembly, bit-exact
+// with src/wifi_cordic.c (the C reference; link one of the two, never both).  Twin:
+// python/wifi_dsss_model.py cordic_vec / cordic_rot.  10 iterations, angles in 2^-16 turn.
+// Both modes share one loop and one tail: step i is "d" (x -= y >> i, y += x >> i, th -= atan_i) when
+// rot ? th >= 0 : y <= 0, i.e. cmp (th & m), (y & ~m) >= 0 with m = rot ? ~0 : 0, else the
+// opposite step.  Calling convention: C (ints in g0.., pointers in a0.., result g0).
+    .section .text
+
+// uint32_t wcordic_phasor_sm16(int32_t th): 32767 exp(j th) as SM16 (Im << 16 | Re)
+    .global _wcordic_phasor_sm16
+    .type _wcordic_phasor_sm16, @function
+_wcordic_phasor_sm16:
+    mvh.s g2, g0;
+    mv g0, 19898;
+    mv g1, 0;
+    mv g5, 0x8000;
+    abs g6, g2;
+    cmp g6, 0x4000;                 // |th| > 1/4 turn: x = -x, th = wrap16(th + 1/2 turn)
+    add g6, g2, g5;
+    sub.gt g0, g1, g0;
+    mvh.s g6, g6;
+    mv.gt g2, g6;
+    jmp _wcordic_core;
+    mv g3, -1;
+    mv g4, 0;
+    .size _wcordic_phasor_sm16, . - _wcordic_phasor_sm16
+
+// int32_t wcordic_angle(int32_t x, int32_t y).  Falls into the core.
+    .global _wcordic_angle
+    .type _wcordic_angle, @function
+_wcordic_angle:
+    mv g2, 0;
+    cmp g0, 0;
+    mv g4, 0x8000;
+    sub.lt g0, g2, g0;
+    sub.lt g1, g2, g1;
+    mv.lt g2, g4;
+    mv g4, 0;
+    mv g3, 0;
+// core: g0 = x, g1 = y, g2 = th, g3 = m (0: vectoring = angle, -1: rotation = phasor), g4 = 0; uses g5..g7, a4.
+// Software loop (the assembler pairs scalar ops only outside hardware loops): 16 cycles per step.
+// One tail for both entries (final squeeze): g0 = m ? sm16s(y) << 16 | sm16s(x) : (int16) th, where
+// sm16s(v) = min(|v|, 32767) | (v < 0) << 15; each predicated op reads the flags of the compare two ops before it.
+// The core is a function symbol of its own inside wcordic_angle (the linker keeps code by function symbol:
+// the phasor's jump references it; checked with a phasor-only and an angle-only link).
+    .global _wcordic_core
+    .type _wcordic_core, @function
+_wcordic_core:
+    mv a4, _wcordic_atan;
+    ldhS.s g7, [a4]+1;
+    and g5, g2, g3;
+wcl:
+    bclr g6, g1, g3;
+    cmp g5, g6;
+    sr.s g5, g0, g4;
+    sr.s g6, g1, g4;
+    sub.ge g0, g0, g6;
+    add.lt g0, g0, g6;
+    add.ge g1, g1, g5;
+    sub.lt g1, g1, g5;
+    sub.ge g2, g2, g7;
+    add.lt g2, g2, g7;
+    cmp g4, 9;
+    add g4, +1;
+    jmp.lt wcl;
+    ldhS.s g7, [a4]+1;
+    and g5, g2, g3;
+    mv g6, 32767;
+    mv g7, 0x8000;
+    abs g5, g1;
+    abs g4, g0;
+    cmp g5, g6;
+    cmp g4, g6;
+    mv.gt g5, g6;
+    mv.gt g4, g6;
+    cmp g1, 0;
+    cmp g0, 0;
+    or.lt g5, g5, g7;
+    or.lt g4, g4, g7;
+    cmp g3, 0;
+    sl g5, g5, 16;
+    mvh.s g2, g2; rts;
+    or g0, g5, g4;
+    mv.eq g0, g2;                   // angle
+    .size _wcordic_core, . - _wcordic_core
+    .size _wcordic_angle, . - _wcordic_angle
+
+    .data
+    .align 4
+// The receivers' shared work budget of the current segment (cycles): set by the caller before the
+// OFDM push (kernels/wifi_rx glue), charged by kernels/wifi_fe and kernels/wifi_dsss per work unit.
+// Lives here because this is the one object both receivers always link.
+    .global _wrt_left
+_wrt_left:
+    .word 0x3FFFFFFF
+// ... and the part of the next segment's budget that kernels/wifi_dsss needs for units that cannot
+// wait (written at the end of wds_push, left out of the front end's share by the glue; 0 without it)
+    .global _wrt_resv
+_wrt_resv:
+    .word 0
+// ... and the arbitration word: non-zero while the OFDM front end demodulates a frame it accepted (a valid
+// L-SIG at 6 / 12 Mbit/s); kernels/wifi_dsss then does not decide its search dumps (the medium is taken;
+// a lock in progress is not affected). 0 without the OFDM receiver.
+    .global _wrt_hold
+_wrt_hold:
+    .word 0
+_wcordic_atan:      // int16 atan(2^-i) in 2^-16 turn, i = 0..9, two per word (low half first)
+    .word 0x12E42000, 0x051109FB, 0x0146028B, 0x005100A3, 0x00140029

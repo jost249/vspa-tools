@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// wfe_scalar -- the two scalar leaf routines of the front end's control code (src/wfe_ctl.sx) as
+// C-callable functions, so that tests/prims and the silicon primitive probe (firmware/
+// wifi_prims_probe) can check them on their own. Reference: wifi_fe.c f32_to_fix() and clip_q().
+// Both are leaf functions: g0..g7 only, no stack.
+
+    .section .text
+
+// int32_t wfe_f2fix(uint32_t b /* g0 */, int k /* g1 */)
+//   trunc_toward_zero(f * 2^k) of the F32 word b, saturated to 0x7FFFFFFF (wifi_fe.c f32_to_fix):
+//   with M = m24 << 8 and t = 158 - e - k, |r| = M >> t for 1 <= t <= 31, 0 for t >= 32 (also
+//   e = 0), saturation for t <= 0.  Clobbers g2..g4 (g1 = k is kept: src/wfe_ctl.sx relies on it).
+    .global _wfe_f2fix
+    .type _wfe_f2fix, @function
+_wfe_f2fix:
+    sl  g2, g0, 1;
+    mv  g4, 0x8000;
+    sr  g2, g2, 24;                 // e
+    sl  g4, g4, 16;                 // 0x80000000
+    add g2, g2, g1;
+    sl  g3, g0, 8;
+    rsub g2, 158;                   // t
+    or  g3, g3, g4;                 // M
+    cmp g2, 0;
+    sr  g3, g3, g2;                 // (t outside 1..31 is fixed up below)
+    not g4, g4;                     // 0x7FFFFFFF
+    mv.le g3, g4;
+    cmp g2, 31;
+    sr.s g4, g0, 31;                // sign: 0 or -1
+    sub.gt g3, g3, g3;   rts;
+    xor g3, g3, g4;
+    sub g0, g3, g4;
+    .size _wfe_f2fix, . - _wfe_f2fix
+
+// void wfe_clip_q(uint32_t *q /* a0 */, uint32_t nwords /* g0, >= 1 */, uint32_t inc /* g1 */)
+//   every half-word h of q[0 .. nwords): with L = 0x33DF + inc (WFE_LLR_CLIP + the frame's clip level increment
+//   WS_CLIPD: d << 10 for a DATA LLR gain 2^d, docs/W12_LLR_GAIN.md; L < 0x7C00), if (h & 0x7FFF) > L then
+//   h = (h & 0x8000) | L (wifi_fe.c clip_q on F16 sign-magnitude halves), two halves per word
+//   without a branch: f = ((w & 0x7FFF7FFF) + (0x7FFF7FFF - L L)) & 0x80008000 flags the halves above the
+//   clip level, M = f - (f >> 15) their magnitude fields.  Reads q[nwords] (one word past the end).
+//   Clobbers g0..g7, a0.
+    .global _wfe_clip_q
+    .type _wfe_clip_q, @function
+_wfe_clip_q:
+    ld  g3, [a0+0];
+    mvD g4, 0x7FFF7FFF;
+    mvD g6, 0x33DF33DF;
+    sl  g2, g1, 16;
+    set.loop g0, 11;
+    or  g1, g1, g2;                 // inc in both halves
+    add g6, g6, g1;                 // L L
+    sub g5, g4, g6;                 // 0x4C204C20 at inc 0
+    not g7, g4;                     // 0x80008000
+    and g1, g3, g4;                                         loop_begin;
+    ld  g2, [a0+2];
+    add g1, g1, g5;
+    and g1, g1, g7;
+    sr  g0, g1, 15;
+    sub g1, g1, g0;
+    bclr g3, g3, g1;
+    and g0, g1, g6;
+    or  g3, g3, g0;
+    st  [a0]+2, g3;
+    mv  g3, g2;                                             loop_end;
+    rts;
+    nop;
+    nop;
+    .size _wfe_clip_q, . - _wfe_clip_q

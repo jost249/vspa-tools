@@ -1,0 +1,20 @@
+// Rule tests for T17-vincr-same (docs/RULES.md): a write through rV beside a set.VRAincr rV, in either
+// text order (tests/machine/vspa/vincr.sx; ISS and silicon differ).
+    .section .text
+    .global _t
+_t:
+    clr.VRA;
+    set.VRAincr rV, 64;
+    set.VRAptr rV, 0;
+    fill.w [rV], g4; set.VRAincr rV, 128;   // expect T17-vincr-same:error
+    fill.w [rV], g5; set.VRAincr rV, 128;
+    set.VRAincr rV, 2; mv.w [rV], g6;       // expect T17-vincr-same:error
+    mv.w [rV], g7; set.VRAincr rV, 4;       // expect T17-vincr-same:error
+    wr.straight; set.VRAincr rV, 64;
+    fill.w [rV], g8; set.VRAincr rS0, 2;
+    fill.w [rV], g9; set.VRAincr rV, 2;
+    set.VRAptr rV, 0;
+    fill.w [rV], g9;
+    rts;
+    nop;
+    nop;

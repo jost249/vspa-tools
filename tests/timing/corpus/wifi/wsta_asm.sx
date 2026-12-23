@@ -1,0 +1,1932 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// wsta_asm.sx -- the station core of the single VSPA image in hand assembly (VSPA2 scalar code).
+// C reference: src/wsta.c (-DWSTA_C=1 builds it instead; the ISS gate of firmware/wifi_sta holds both to the
+// same results). API include/wsta.h, layout include/wsta_layout.h, data in src/wsta.c, prose docs/STA_IMAGE.md.
+//
+// Conventions (kernels/wifi_mac/src/wmac.sx, kernels/wifi_dsss/doc/wifi_dsss.md "toolchain"):
+//  - C ABI: integers g0.., pointers a0.., result g0; g8..g11 and a12..a15 are callee-saved and NOT used here,
+//    so nothing is saved and nothing goes on the stack. Every call clobbers g0..g7 and a0..a3: values that
+//    must survive a call live in wsta (W_TMP.. are the scratch words).
+//  - A load / mpy result is used at the earliest 4 ops later. A predicated op or a conditional jump reads the
+//    flags as the op TWO before it left them (so "cmp; x; op.cc" and "cmp A; cmp B; op.cc(A); op.cc(B)");
+//    only cmp / btst set flags. jmp / jsr / rts have two delay slots that always execute; no jump in a delay
+//    slot, jumps at least 3 ops apart. "jsr gX" / "jmp gX" take gX as it was TWO ops before the jump (found
+//    on the ISS: "mv.ne g4, f; jsr g4" called the old g4). Stores cannot be predicated. `make lint` (firmware/wifi_sta) checks
+//    the load-use and flag distances.
+//  - Size: two short ops share one 8-byte packet; a jump and each delay slot take a packet of their own, and so
+//    do 32-bit immediates and symbol addresses (which are fine in a delay slot). Hence: predicated ops instead
+//    of branches, delay slots that do work, "op; rts;" in one packet, tail calls and fall-through chains
+//    (record hook -> mirror -> mir_tail -> jq_put, engine -> tx_start, tx_rp -> tx_post).
+//  - The linker removes functions nobody references BY THEIR FUNCTION SYMBOL: every routine here lies inside
+//    a function that is called by name.
+//  - Internal routines and what they clobber (besides what their callees do):
+//      jq_put   g0 = DMEM address, g1 = host byte offset, g2 = bytes | flags      g3..g7
+//      mir_tail jq_put {g0, g1 + g6, g2}, then the status block job                g0..g7
+//      mirror   the record (DMEM address) in W_TMP + 1                           g0..g7
+//      _wsta_h_arm / _wsta_h_go  the MAC's ARM and GO (see there)            everything
+//      tx_arm   g0 = slots of the frame opened in wifi_tx                         everything
+#include "wifi_rx_glue.h"
+#include "wmac_layout.h"
+#include "wsta_layout.h"
+#include "wifi_dec_fint.h"            // (WIFI_HT_AMPDU, HT stage 2: FO_FLAGS, FO_DUE; docs/ST2_VSPA.md)
+#ifndef WIFI_HT_AMPDU
+#define WIFI_HT_AMPDU 0
+#endif
+// WIFI_HT_BAR (docs/BAR.md): the BlockAckReq answer -- in the M4TX stage-2 images (the stage-2 image without the M4 TX
+// manager has no PRAM left)
+#ifndef WIFI_HT_BAR
+#define WIFI_HT_BAR (WIFI_HT_AMPDU && WSTA_M4TX)
+#endif
+#if WIFI_HT_BAR && !(WIFI_HT_AMPDU && WSTA_M4TX)
+#error "WIFI_HT_BAR (the BAR answer) is the M4TX stage-2 image's (ack_begin's M4PAR path)"
+#endif
+#define WSTA_BA_OCTETS 32           // (HT stage 2) the compressed Block Ack incl. FCS
+#ifdef STA_TAPS
+#define SVC_BETWEEN _tap_service
+#define DS_PUSH _tap_wds_push
+#else
+#define SVC_BETWEEN _wsta_service_p
+#define DS_PUSH _wds_push_p
+#endif
+
+#define W(k)    _wsta + 2 * (k)
+#define SB(k)   _wsta_sb + 2 * (k)
+#define CF(k)   _wmac_cfg + 2 * (k)
+#define DS(o)   _wds_S + (o)
+#define FRM(o)  _wds_FR + (o)
+
+// host config words used here (include/wsta.h)
+#define HC_TX_BASE 9
+#define HC_TX_SLOT_BYTES 11
+#define HC_ST_BASE 14
+#define HC_ST_ENTRIES 15
+#define HC_REC_BASE 17
+#define HC_PSDU_BASE 18
+#define HC_REC_MASK 19
+#define HC_ACK_STORE 20
+#define HC_PSLOT 16                 // (HT stage 2) the PSDU slot shift (pchunk; kernels/wifi_rx ht_sig: the HT LENGTH limit)
+#ifndef WSTA_HTTX
+#define WSTA_HTTX 0                 // 1 (make STA_HTTX=1, docs/HT_TX.md; needs M4TX): HT-mixed own frames (MCS 0..7, the M4's blocks)
+#endif
+#ifndef WSTA_ATX
+#define WSTA_ATX 0                  // 1 (make STA_ATX=1, docs/AMPDU_TX.md; needs HTTX): own PSDUs streamed through the ring
+#endif
+#if WSTA_ATX
+// The PSDU of an own OFDM frame streams through the ring (the front end's, blanked while we transmit): stream octet p
+// (p = 0 at the job's start, the window offset TXC word 8 = the PSDU - 32) lies at ATX_D0 + (p mod 1024); the halves H0
+// (ring octets 32..543) and H1 (544..1055) are refilled alternately one half ahead of the bit stage's cursor, H1 with
+// the 64 octets behind it (the guard at 1056..1119 = the next H0's first 64: a FECU command that crosses the end reads
+// on in the guard, and the cursor wraps by 1024 octets behind it). The M4's first job brings octets 0..1087 (or the
+// whole PSDU, DSSS); W_APOS = the octets fetched behind octet 1024 (0 at the open).
+#define ATX_D0   (_wfe_RING + WSTA_PSDU_HW - 16)    // halfword address of stream octet 0
+#define ATX_LEFT 27                 // TXC word: the stream's octets behind its first 1024 (0 if none; 8-byte multiple)
+#define ATX_SRC  28                 // TXC word: the window offset of stream octet 1024 (TXC word 8 + 1024)
+#define W_APOS   W_O_HDR            // (the C reference's word: unused by the assembly core) octets fetched behind 1024
+#endif
+#ifndef WSTA_M4TX
+#define WSTA_M4TX 0                 // 1 (make M4TX=1, docs/PH3.md, VSPA_2KB_PLAN phase 3): the module's M4 is the TX manager
+#endif                              //   (WMAC_M4TX + WMAC_M4TXJ + WTF_M4PAR; the kick: firmware/wifi_sta WSP_M4KICK)
+#ifndef WMAC_M4TX
+#define WMAC_M4TX WSTA_M4TX
+#endif
+#if WMAC_M4TX
+#define WSTA_SB_OFF 0x100           // (M4TX) config 26 + TX command 32 words = 232 B from window offset 0: the block behind them
+#define _wmac_rq (_wmac_cfg + 2 * WMAC_CFG_WORDS)   // (M4TX) the TX command rides in wmac_cfg behind the config words
+#else                               //   (one object: the config DMA's adjacency, docs/DMEM_PLAN.md 11)
+#define WSTA_SB_OFF 0x80
+#endif
+#define WJ_WR   0x10000
+#define WJ_HDR  0x20000
+#define WJ_DESC 0x40000
+#define WJ_STG  0x80000
+#ifndef STG_FIRST
+#if WSTA_PHY_B
+#define STG_FIRST 4                 // the 802.11b variant encodes the DSSS ACK only
+#else
+#define STG_FIRST 1
+#endif
+#endif
+#define WTS_FETCH 1
+#define WTS_READY 2
+#define WTS_PLAY  3
+#define SLOT80  320
+#define ZERO80  256
+#define PADMAX  256                 // = ZERO80: one zero command + slot 0 = the DAC channel's two (silicon)
+#define LATE_OFDM 640
+#define LATE_DSSS 1440
+#define GUARD80 80
+#define DREC_FRAME 4
+#define DREC_FWORDS 9
+
+#ifndef WSTA_DACBUF
+#define WSTA_DACBUF 2
+#endif
+#ifndef WMAC_M4STG
+#define WMAC_M4STG 0                // 1 (draft): the stage block comes with the config refresh, gated here
+#endif
+#define WSTA_TXC_WORDS 32           // (M4TX) the TX command behind the config words: one refresh brings both
+#ifndef WRX_M4REC
+#define WRX_M4REC 0
+#endif
+#ifndef WTF_M4HEAD
+#define WTF_M4HEAD 0                // 1 (draft, needs WTF_M4PAR): the parameter block starts with the frame's head image (w0,
+#endif                              //   gain words w1..w3, L-SIG carrier vector): wifi_tx reads it there, wsta_head is gone;
+                                    //   a4 = the block through the bit stage's begin call (it keeps a4)
+#ifndef WMAC_M4TXJ
+#define WMAC_M4TXJ WSTA_M4TX                // 1 (draft, needs WMAC_M4TX): the PSDU job's bytes | WJ_DESC come ready in the TX command
+#endif
+#ifndef WTF_M4PAR
+#define WTF_M4PAR WSTA_M4TX                 // 1 (draft, linked only): the TX bit stage's frame parameters and PLCP words are the M4's
+#endif
+#define WSTA_RQ_PAR 16              // (M4PAR) the own frame's parameter block: TX command words 16..22
+// (M4PAR) wsta_ackx behind the stage block: the M4's response parameter blocks (wsta_layout.h WSTA_X_DPAR, _OPAR, _BADD)
+#if WSTA_DACBUF != 2
+#error "the assembly core alternates between two DAC slot buffers"
+#endif
+// -DWSTA_PHY_B=1 (firmware/wifi_sta: make STA_PHY=b): the 802.11b-only variant of the SAME core. No OFDM front
+// end, decoder, glue or OFDM TX bit stage is called (the linker drops them); the receive side is wsb_push (the
+// front end's DC removal into the shared ring, arithmetic unchanged) + the DSSS receiver; own frames and the ACK
+// are DSSS only. Everything else (MAC, TX engine, host jobs) is the same code.
+#ifndef WSTA_PHY_B
+#define WSTA_PHY_B 0
+#endif
+// WFE_HOLD1 (the station image's front end): an OFDM frame end leaves _wrt_hold = -1, so the DSSS receiver's restart
+// after the frame waits one more push (it would re-read up to 511 old ring samples in the frame end's push: scenario J)
+#if defined(WFE_HOLD1) && WFE_HOLD1 && !WSTA_PHY_B
+#define WSTA_HOLD1 1
+#else
+#define WSTA_HOLD1 0
+#endif
+#ifndef WSTA_FIRE
+#define WSTA_FIRE 0
+#endif
+#ifndef WSTA_ODEC
+#define WSTA_ODEC _wifi_dec_out     // the OFDM PSDU buffer (the decoder's; scenario O: the stub's own, iss/ostub.c)
+#endif
+#ifndef WSTA_RXPUSH
+#define WSTA_RXPUSH _wifi_rx_push   // (the ISS harness's scenario O routes it through its decoder stub, iss/ostub.c)
+#endif
+
+    .section .text
+
+// ---------------------------------------------------------------------------------------------
+// void wifi_rx_record_hook(const uint32_t *rec /* a0 */, uint32_t decoded /* g0 */)
+// The glue committed a record: the end of a frame reported at its L-SIG goes to the MAC; then the
+// record (and the PSDU if decoded) is mirrored. Falls through into mirror.
+#if WSTA_PHY_B
+    .type mirror, @function
+#else
+    .global _wifi_rx_record_hook
+    .type _wifi_rx_record_hook, @function
+_wifi_rx_record_hook:
+    ld g1, W(W_O_OPEN);
+    ld g3, [a0 + 2 * R_STATUS];
+    ld g6, [a0 + 2 * R_LEVEL];
+    ld g5, _wrx_frm + FO_LENGTH;
+    mv g2, a0;
+    cmp g0, 0;
+    mv g7, 0;
+    st W(W_TMP + 1), g2;
+    mv.eq g5, g7;                   // the PSDU's octets for its last chunks: LENGTH if decoded, else none
+    st W(W_TMP + 3), g5;            // (ptail's)
+    cmp g1, 1;                      // OPEN 1: reported at its L-SIG (else none, or decoded but hidden from the MAC)
+    btst g3, 8;                     // WRX_FCS_OK
+    jmp.ne rh_mir;
+    st W(W_O_OPEN), 0;              // (every record closes the context)
+    mv g4, 0;
+    mv.eq g0, g4;                   // ok = decoded && FCS ok
+    mv g1, g6;
+    jsr _wmac_end;                  // (ok g0, level g1, w a0)
+    st W(W_OWN), g4;
+#if WRX_M4REC
+    mv a0, WSTA_ODEC;               // (M4REC draft: the header in the decoder's buffer, no copy in the record)
+#else
+    add a0, 2 * R_PSDU;
+#endif
+rh_mir:
+    jsr ptail;                      // the PSDU's last chunks (a0 buffer, octets in W_TMP + 3, a1 context; keeps W_TMP + 1)
+    mv a0, WSTA_ODEC;
+    mv a1, _wsta + 2 * W_O_SENT;
+#endif
+// mirror: the record (DMEM address in W_TMP + 1) -> record slot, then the status block with rec_head + 1 (the queue
+// is in order: the head never precedes its data; the PSDU went ahead in chunks)
+mirror:
+    ld g6, CF(HC_REC_MASK);
+    ld g5, SB(SB_REC_HEAD);
+    ld g1, CF(HC_REC_BASE);
+    ld g0, W(W_TMP + 1);            // (the record)
+    mv g2, 64 | WJ_WR;
+    and g6, g6, g5;                 // k = rec_head & mask
+    add g5, 1;
+    sl g6, g6, 6;                   // (+ rec_base in mir_tail's call slot)
+    st SB(SB_REC_HEAD), g5;
+// mir_tail: the job {g0, g1 + g6, g2}, then the status block (after whatever it announces)
+    .global _wsta_mir_tail
+    .global _wsta_jq_put
+#if WSTA_FIRE
+// (experiment r2k_struct: no job queue -- every host job is started at once on its DMA channel, _wsta_jq_put in the pump)
+#define jq_put _wsta_jq_put
+_wsta_mir_tail:
+mir_tail:
+    jsr jq_put;
+    add g1, g1, g6;                 // mirror: rec_base + 64 k
+    nop;
+    mv g0, _wsta_sb;
+    jmp jq_put;
+    mv g2, (SB_WORDS << 2) | WJ_WR;
+    mv g1, WSTA_SB_OFF;
+#else
+_wsta_mir_tail:                     // (the MAC's inline STATUS handler, kernels/wifi_mac -DWMAC_ACT)
+mir_tail:
+    jsr jq_put;
+    add g1, g1, g6;                 // mirror: rec_base + 64 k
+    nop;
+    .global _wsta_sb_put
+_wsta_sb_put:                       // (the MAC's status with -DWMAC_M4TX: the status block alone)
+    mv g0, _wsta_sb;
+    mv g2, (SB_WORDS << 2) | WJ_WR;
+    mv g1, WSTA_SB_OFF;
+// jq_put: append the job {g0 DMEM address, g1 host byte offset, g2 bytes | flags}; a full queue takes
+// it in the spare slot behind the queue (dropped) and counts it. Clobbers g3..g7.
+_wsta_jq_put:                       // (the MAC's inline FETCH and STAGE handlers)
+jq_put:
+    ld g3, W(W_JQ_H);
+    ld g4, W(W_JQ_T);
+    ld g6, SB(SB_Q_FULL);
+    mv g5, _wsta + 2 * W_JQ;
+    sl g7, g3, 29;
+    sub g4, g3, g4;
+    sr g7, g7, 26;                  // 8 halfwords per job
+    cmp g4, WSTA_JQ_N;
+    mv g4, 8 * WSTA_JQ_N;
+    mv.hs g7, g4;                   // full: the spare slot
+    mv g4, 1;
+    add.lo g3, g3, g4;
+    add.hs g6, g6, g4;
+    add g5, g5, g7;
+    st W(W_JQ_H), g3;
+    st SB(SB_Q_FULL), g6;
+    st [g5 + 0], g0; rts;
+    st [g5 + 2], g1;
+    st [g5 + 4], g2;
+#endif
+#if WSTA_PHY_B
+    .size mirror, . - mirror
+#else
+    .size _wifi_rx_record_hook, . - _wifi_rx_record_hook
+#endif
+
+// ---------------------------------------------------------------------------------------------
+// Long frames (docs/STA_IMAGE.md "Receive frames up to 2 KB"): pchunk -- a0 = the PSDU buffer (halfword address;
+// octet n at n for n < WSTA_RXBUF, else at WSTA_RXBUF / 2 + n % (WSTA_RXBUF / 2)), g1 = octets final, a1 = the
+// context {sent, key} (W_D_SENT / W_O_SENT), g2 = 1: also a partial chunk (the frame end). Queues one
+// WSTA_RXCHUNK-octet chunk to the host's PSDU slot (key & rec_mask) << 11 at byte `sent` when a whole one is
+// final (or, with g2, any octet). ptail = pchunk four times with g2 = 1 (ptail2 twice), the octets in W_TMP + 3:
+// at the frame end up to 4 chunks = the whole 256-octet ring are not yet queued (docs/W11_RATE36.md: at 36 Mbit/s
+// the decoder's last push releases ~150 octets -- the 48-octet traceback, the last symbol and its lag -- so with
+// 128-octet chunks and two tail calls the ring had been overwritten and the frame's last chunk never went out).
+// Clobbers g0..g7, keeps a0..a3.
+    .type ptail, @function
+ptail:
+    jsr ptail2;
+    nop;
+    nop;
+ptail2:
+    jsr pchunk;
+    ld g1, W(W_TMP + 3);            // (pchunk reads g1 at its 7th op)
+    mv g2, 1;
+    ld g1, W(W_TMP + 3);
+    mv g2, 1;
+pchunk:
+    ld g3, [a1 + 0];                // sent
+    ld g4, [a1 + 2];                // key
+    ld g5, CF(HC_REC_MASK);
+    ld g6, CF(HC_PSDU_BASE);
+#if WIFI_HT_AMPDU
+// (HT stage 2: host config word 16 = the slot shift s: (rec_mask + 1) >> s slots of 2 KB << s, slot ((key << s) &
+// rec_mask) << 11 -- the same PSDU log as 4 slots of 8 KB with s = 2 and rec_mask 15)
+    ld g0, CF(HC_PSLOT);
+    mv g7, WSTA_RXCHUNK - 1;
+    cmp g2, 0;
+    sub g1, g1, g3;                 // octets final, not queued
+    sl g4, g4, g0;
+    sub.ne g7, g7, g7;              // (the frame end: any octet)
+    and g4, g4, g5;
+#else
+    mv g7, WSTA_RXCHUNK - 1;
+    cmp g2, 0;
+    sub g1, g1, g3;                 // octets final, not queued
+    and g4, g4, g5;
+    sub.ne g7, g7, g7;              // (the frame end: any octet)
+#endif
+    sl g4, g4, WSTA_PSLOT_LOG2;
+    cmp g1, g7;
+    sl g5, g3, 32 - WSTA_RXBUF_LOG2 + 1;
+    jmp.le ret;                     // not yet
+    sr g5, g5, 32 - WSTA_RXBUF_LOG2 + 1;
+    add g6, g6, g4;
+    cmp g3, WSTA_RXBUF;
+    add g5, WSTA_RXBUF / 2;         // sent % (BUF / 2) + BUF / 2 ...
+    mv.lo g5, g3;                   // ... or sent (< BUF)
+    add g1, g6, g3;                 // psdu_base + slot + sent
+    sr g5, g5, 1;
+    add g3, WSTA_RXCHUNK;
+    mv g0, a0;
+    add g0, g0, g5;
+    jmp jq_put;
+    mv g2, WSTA_RXCHUNK | WJ_WR;
+    st [a1 + 0], g3;
+    .size ptail, . - ptail
+
+// ---------------------------------------------------------------------------------------------
+// The MAC's actions (kernels/wifi_mac -DWMAC_ACT, doc 3.3): the MAC jumps to the handler of ARM and GO while its
+// call is running (no action ring, no drain), with the store index / the cancel reason in g0 and ARM's words 1..3 in
+// g1..g3; TX, STAGE, ARMST, FETCH and STATUS are inline in the MAC (on this file's jq_put, mir_tail, tx_stop and state
+// words). A handler clobbers g0..g7 and a0..a6 and returns to the MAC with rts. Every entry is global (the MAC
+// references it by name); the block is one function for the linker (it is referenced by _wsta_h_arm).
+    .global _wsta_h_arm
+    .global _wsta_h_go
+    .global _wsta_tx_stop
+    .type _wsta_h_arm, @function
+
+// ARM: g0 = ACK variant (WX_ACK_*: OFDM 6 / 12 / 24, DSSS 1), w1 = ACK start, w3 = the received frame's PSDU word 0
+// (FC | Duration). Half duplex: refused while an own frame is pending or on air. The response is an ACK, or a CTS for an
+// RTS (FC bit 2: the MAC arms no other control frame): the same 14 octets but FC 0xC4 and Duration = the RTS's - SIFS -
+// CTS airtime. Its word 0 is written into the stage block's PSDU and the FCS there is corrected by the CRC-32 of the
+// change (CRC is linear: the change of the 10 covered octets, octets 0..3 only, run through 80 register steps), so the
+// stage block always holds a frame with a valid FCS (the host's ACK, or the last CTS) and nothing else is kept.
+// The response is encoded on the fly from the stage block (wsta_stg: the PSDU + FCS, seed, gain words), into
+// wsta_head exactly as an own frame: DSSS at once (software bit stage) and fed per slot by the play loop; OFDM: the
+// descriptor head now (w0, gain words), the FECU stream at the L-SIG slot (ack_begin: the receivers are blanked by
+// then, the decoder is done with the FECU). Its first 80 MSps block is rendered now, so GO costs only the post; the
+// DSSS response goes out at its deadline on ARM alone (speculative: the verdict comes too late) and keeps the
+// receivers running.
+#define STP (2 * (WSTA_X_STG + WSTA_STG_PSDU))   // halfword of the PSDU in wsta_ackx (FCS octets 0, 1 at STP + 5, 2, 3 at STP + 6)
+_wsta_h_arm:
+    ld g7, W(W_ST);
+    ld g2, SB(SB_ACK_DROP);
+    mv a3, _wsta_ackx;              // the tables and the stage block (wsta_layout.h WSTA_X_*)
+    mv g4, 1;
+    cmp g7, 0;                      // an own frame pending or on air: refused, counted
+    ld g6, [a3 + STP];              // the PSDU's word 0 as staged (the host's ACK) or last written
+    ld.x2 g5, [a3 + g0];            // WSTA_X_CTS + v: 0x10 - (SIFS + CTS airtime, us) << 16
+    add.ne g2, g2, g4;
+    jmp.ne ret;
+    st SB(SB_ACK_DROP), g2;         // (unchanged unless refused)
+    ld g7, [a3 + 2 * WSTA_X_CRCP];  // CRC-32 polynomial, reflected
+    ldh g4, [a3 + STP + 5];
+    ldh g2, [a3 + STP + 6];
+    btst g3, 2;                     // FC bit 2: an RTS (FC 0x00B4, the MAC arms no other control frame) -> CTS
+    add g5, g5, g3;                 // CTS: FC 0xC4, Duration - SIFS - CTS airtime
+    mv g3, 0xD4;                    // ACK: FC 0xD4, Duration 0
+    mv.ne g3, g5;
+    xor g6, g6, g3;                 // the change of the covered octets 0..3
+    st [a3 + STP], g3;
+    set.loop 80, 3;                 // its CRC-32 over the 10 covered octets (zero init, no final xor)
+    st W(W_T20), g1;
+    mv g5, 0;
+    btst g6, 0;                                             loop_begin;
+    sr g6, g6, 1;
+    xor.ne g6, g6, g7;                                      loop_end;
+    xor g4, g4, g6;
+    sr g6, g6, 16;
+    xor g2, g2, g6;
+    sth [a3 + STP + 5], g4;         // FCS ^= it
+    sth [a3 + STP + 6], g2;
+    mv g4, 1;
+    cmp g0, WX_ACK_DSSS1;
+    sl g6, g0, 2;
+    mv.eq g5, g4;                   // DSSS: GO now, the receivers keep running
+    add g6, WSTA_X_TAB + 1;         // (variant v: words TAB + 4 v + 1 rate, + 2 gain words' offset, + 3 descriptor w0)
+    st W(W_KIND), g4;
+    st W(W_GO), g5;
+    jmp.eq arm_dsss;
+    mv g4, _wtf_dsss_begin;         // (arm_dsss's bit stage)
+    ld.x2 g2, [a3 + g6];            // rate code
+#if !WSTA_PHY_B && WTF_M4HEAD
+    st W(W_D_KEEP), g5;             // (0)
+    mv g7, a3;
+    nop;
+    add g7, g7, g2;                 // the variant's block: head image + bit-stage parameters
+    st W(W_STG), g2;                // (= W_ABEG: the FECU stream of this ACK is pending, ack_begin; its halfword offset)
+    jmp tx_open_s;
+    mv a4, g7;
+    nop;
+#elif !WSTA_PHY_B
+    st W(W_D_KEEP), g5;             // (0)
+    mv g7, g6;
+    add g6, 1;
+    ld.x2 g6, [a3 + g6];            // gain words (halfword offset in wsta_ackx)
+    add g7, 2;
+    ld.x2 g5, [a3 + g7];            // descriptor w0: version 1, N_BPSC << 16, nslots
+#if WIFI_HT_AMPDU
+// the Block Ack instead of the ACK (HT stage 2, docs/ST2_VSPA.md): the frame is an A-MPDU whose MPDUs to us ask for one
+// (the decoder's FO_DUE bit 1; the MAC arms an A-MPDU at its frame end, on the latched header of a good MPDU). The BA
+// (32 octets, wsta_ba) is 18 octets longer than the ACK: 6 / 3 / 1 symbols more at OFDM 6 / 12 / 24; its word 0 =
+// 0x94 | (Duration - SIFS - BA airtime) << 16 = the CTS constant + 0x84 - the extra airtime; ack_begin writes its
+// addresses and FCS at the L-SIG slot
+// (WIFI_HT_BAR, docs/BAR.md) a BlockAckReq (FC 0x0084; the MAC arms it like an RTS) gets the Block Ack too, kind 2:
+// ack_begin's ba_fin moves the scoreboard to the BAR's SSN first
+#if WIFI_HT_BAR
+    ld g4, [a0 + 0];                // the frame's word 0: the MAC's w (an A-MPDU's: the record's latch-G copy; a BAR's: the
+#else                               //  decoder's buffer)
+    ld g4, _wdec_mh;                // the frame's word 0 (latch G: the MPDU the MAC armed on)
+#endif
+    ld g7, _wrx_frm + FO_DUE;
+    ld.x2 g1, [a3 + g0];            // WSTA_X_CTS + v
+#if WIFI_HT_BAR
+    btst g3, 6;                     // the response's FC as written above: bit 6 clear = 0x94, the BAR's (ACK 0xD4, CTS 0xC4)
+#endif
+    mv g3, 6;
+    sr g3, g3, g0;                  // 6, 3, 1
+#if WIFI_HT_BAR
+    or.eq g7, 2;                    // a BAR: as if DUE = 2 (an A-MPDU's Block Ack: DUE = 3, the kind)
+#else
+    nop;
+#endif
+    sr g4, g4, 16;
+    sl g4, g4, 16;
+    add g4, g4, g1;
+    sl g1, g3, 18;
+    add g4, 0x84;
+    sub g4, g4, g1;                 // the BA's word 0
+    btst g7, 1;                     // the Block Ack is due
+    mv g1, 1;                       // the response kind: 1 ACK / CTS ...
+#if !WIFI_HT_BAR
+    mv g7, 3;
+#endif
+    mv.ne g1, g7;                   // ... 3 the Block Ack (after an A-MPDU; 2 after a BAR)
+    add.ne g5, g5, g3;              // its slots
+    st _wsta_ba, g4;                // (harmless when no Block Ack follows)
+    st W(W_KIND), g1;
+#endif
+    st W(W_STG), g2;                // (= W_ABEG: the FECU stream of this ACK is pending, ack_begin)
+    ld g1, [a3 + g6];
+    add g6, 2;
+    ld g2, [a3 + g6];
+    add g6, 2;
+    ld g3, [a3 + g6];
+    st _wsta_head, g5;              // w0
+    st _wsta_head + 2, g1;          // gain words w1..w3
+    jmp tx_open_s;
+    st _wsta_head + 4, g2;
+    st _wsta_head + 6, g3;
+#endif
+// the DSSS response: the bit stage at once, its first code word, then as an own frame
+arm_dsss:
+#if WIFI_HT_BAR
+// (docs/BAR.md) no DSSS Block Ack: a BAR at a DSSS rate (the response's FC 0x94 above, bit 6 clear) is not answered
+// (W_ST stays idle: the MAC's GO finds nothing armed). The FRITZ!Box sends its BARs at OFDM 6 Mbit/s
+    btst g3, 6;
+    nop;
+    jmp.eq ret;                     // (its delay slots: the DSSS path's own first two ops -- not W_D_KEEP's store: a
+#endif                              //  W_D_KEEP = 1 left behind made the DSSS path send, ISS)
+    add a0, a3, STP;                // (a3 = wsta_ackx)
+#if WTF_M4HEAD
+    add a4, a3, 2 * WSTA_X_DPAR;    // the DSSS response's block (the M4's, with the stage block)
+#elif WTF_M4PAR
+    add a2, a3, 2 * WSTA_X_DPAR;    // the DSSS response's parameter block (the M4's, with the stage block)
+#else
+    mv g0, WSTA_ACK_OCTETS;
+    mv g1, 1;                       // WTF_RATE_DSSS1, long preamble
+    mv g2, 0;
+#endif
+    st W(W_D_KEEP), g5;             // (1)
+// tx_open_x: begin a frame in the bit stage g4 (_wtf_dsss_begin: psdu a0, len g0, rate g1, flags g2 -- the codes of
+// slots 0..3, slot 0 rendered at once; _wtf_frame_begin: psdu a0, len g0, rate g1, seed g2 -- w0 and the L-SIG lane
+// vector) into wsta_head; tx_open_s: open the frame in wsta_head in wifi_tx and arm it
+tx_open_x:
+    jsr g4;                         // (g4 as it was two ops before) -> slots; head[0] (OFDM: + head[4..5])
+#if WTF_M4HEAD
+    nop;
+#else
+    mv a1, _wsta_head;
+#endif
+    st W(W_STG), 0;                 // (W_ABEG: no OFDM ACK stream pending)
+tx_open_s:
+    jsr _wifi_tx_start;             // (base a0, idx g0) -> slots
+#if WTF_M4HEAD
+    mv a0, a4;
+#else
+    mv a0, _wsta_head;
+#endif
+    mv g0, 0;
+// tx_arm: a frame of g0 slots is open in wifi_tx: render its first block, READY.
+tx_arm:
+    mv g1, 0;
+    st W(W_CANCEL), g1;
+#if WTX_INL
+    mv g5, _wtx_ipz;                // (W34: _wifi_tx_interp_reset was this tail jump: IPPU hist = 0, ib = 0)
+    jsr _wtx_ipj;
+    st W(W_NSLOTS), g0;
+    st W(W_POSTED), g1;
+#else
+    jsr _wifi_tx_interp_reset;
+    st W(W_NSLOTS), g0;
+    st W(W_POSTED), g1;
+#endif
+    mv g1, WTS_READY;
+    st W(W_ST), g1;
+// tx_render: the next DAC slot into its buffer: a frame slot, or the flush slot after the last one
+// (or on a cancel).
+tx_render:
+    ld g2, W(W_CANCEL);
+    ld g0, W(W_POSTED);
+    ld g1, W(W_NSLOTS);
+    mv g4, 2 * SLOT80;
+    cmp g2, 0;
+    mv g5, _wifi_tx_idle;
+    sub.ne g1, g1, g1;              // cancel: no frame slot
+    cmp g0, g1;
+    mv g3, _wsta_dacbuf;
+    mv.lo g5, _wifi_tx_slot;
+    btst g0, 0;
+    jsr g5;                         // (g5 as it was two ops before)
+    add.ne g3, g3, g4;              // the slot buffer: posted & 1 (a7 survives wifi_tx_slot / wifi_tx_idle: they
+    mv a7, g3;                      // use a0..a6 only, kernels/wifi_tx/src/wtx.sx)
+    jmp _wifi_tx_interp;            // (out a0)
+    mv a0, a7;
+    nop;
+
+// GO: g0 = reason, g5 = W_KIND (the MAC loads it 3+ ops before its jump here). Reason 0: the start is allowed;
+// else the ACK is cancelled.
+_wsta_h_go:
+    cmp g5, 0;
+    ld g7, W(W_ST);
+    sub.eq g0, g0, g0;              // not an ACK: as if GO
+    ld g4, SB(SB_ACK_CANCEL);
+    mv g5, 1;
+    cmp g7, WTS_READY;
+    st W(W_GO), g5;                 // (harmless before a cancel or without an ACK: every arming sets it)
+    sub.lo g0, g0, g0;              // nothing armed: as if GO
+    cmp g0, 0;
+    nop;
+    jmp.eq ret;                     // GO (or nothing armed)
+    add.ne g4, g4, g5;              // a cancel is counted (W11: in the slot, -1 packet)
+    st SB(SB_ACK_CANCEL), g4;
+// tx_stop: on air: the flush slot next, then stop; else forget the frame. Clobbers g0..g4.
+_wsta_tx_stop:                      // (the MAC's inline ARMST handler)
+tx_stop:
+    ld g0, W(W_ST);
+    ld g1, W(W_CANCEL);
+    ld g2, W(W_GO);
+    mv g3, 0;
+    cmp g0, WTS_PLAY;
+    mv g4, 1;
+    mv.eq g1, g4;
+    mv.ne g1, g3;
+    mv.ne g0, g3;
+    mv.ne g2, g3;
+    st W(W_ST), g0; rts;
+    st W(W_CANCEL), g1;
+    st W(W_GO), g2;
+
+// rxprog: a receiver's progress in this segment (both PHYs, after its push): g1 = PSDU octets final, a0 = the PSDU
+// buffer, a1 = its receive context {SENT, POFF, OPEN} (W_O_SENT / W_D_SENT), g4 = 0 if the frame owns the MAC frame
+// and its PSDU is running. A frame with OPEN != 0 streams its final octets to the host (pchunk: keeps a0..a3); then,
+// if OPEN = 1 (OFDM: reported to the MAC; an OFDM frame decoded but hidden from the MAC has OPEN = its rate >= 6),
+// the header goes to the MAC once 12 octets are in, once per frame: the MAC's FF_HDR (set by wmac_hdr, cleared by
+// wmac_sig; wmac_end calls wmac_hdr itself if the header never came). Clobbers what wmac_hdr / pchunk clobber.
+rxprog:
+    ld g3, [a1 + 4];                // OPEN
+    ld g2, _wmac_s + 2 * WMAC_S_FF;
+    mv g5, 1;
+    cmp g1, 12;
+    cmp g3, 0;
+    mv.lo g4, g5;                   // (fewer than 12 octets: the flags of cmp g1, 12)
+    xor g6, g3, g5;                 // (not reported)
+    sl g2, g2, 31;                  // (FF_HDR: the header is in the MAC)
+    or g4, g4, g6;
+    or g4, g4, g2;                  // 0: the header goes to the MAC
+    jsr.ne pchunk;                  // (buffer a0, octets g1, context a1, g2 = 0; the flags of cmp g3, 0)
+    mv a2, g4;
+    mv g2, 0;
+    mvB g4, a2;
+    cmp g4, 0;
+    nop;
+    jmp.eq _wmac_hdr;               // (w a0)
+    nop;
+    nop;
+ret:
+    rts;
+    nop;
+    nop;
+    .size _wsta_h_arm, . - _wsta_h_arm
+
+// ---------------------------------------------------------------------------------------------
+#if !WSTA_PHY_B
+// int wifi_rx_sig_hook(int n_sym /* g0 */): an L-SIG was accepted (the record's START and SIG are
+// written). Arbitration: a DSSS lock without an SFD loses (restart), a DSSS frame past its SFD wins
+// (the event is dropped). Returns n_sym.
+    .global _wifi_rx_sig_hook
+    .type _wifi_rx_sig_hook, @function
+_wifi_rx_sig_hook:
+    ld g1, _wrx_rec;
+    ld g2, DS(WD_S_ST);
+    ld g3, W(W_OWN);
+    ld g4, W(W_D_REINIT);
+    ld g6, _wifi_rx_cnt + 2 * C_SIG_OK;
+    ld g5, _wifi_rx_active;         // (the rate in Mbit/s, >= 6, while a frame is decoded; 0 for a skipped one)
+    st W(W_TMP), g0;
+    mv g7, 1;
+    sl g6, g6, 1;
+    add g6, 2;                      // the PSDU slot key 2 SEQ of the record this frame will be (sig_ok + 1)
+    cmp g2, WD_ST_LOCK;
+    ld g2, [g1 + 2 * R_SIG];        // (the record: g1 as the base)
+    mv.eq g4, g7;                   // d_reinit = 1
+    mv.eq g3, g7;                   // (and the DSSS does not own the frame)
+    st W(W_O_POFF), g6;             // the PSDU context {SENT 0, key, OPEN} also for a frame the MAC does not see
+    st W(W_O_OPEN), g5;             // (dropped below; OPEN = its rate >= 6 if decoded): its PSDU still streams to the
+    cmp g3, 2;                      // host (rxprog) and its record's tail goes into its OWN slot -- before, the tail
+    ld g1, [g1 + 2 * R_START];      // went to the previous frame's slot (W7 bug 3), and octets 256.. never came (W9
+    jmp.eq ret;                     // dropped (g0 = n_sym)      bug 2, docs/W9_CTS_RATES_SILICON.md)
+    st W(W_D_REINIT), g4;
+    st W(W_O_SENT), 0;
+    mpy g0, 80;
+    mv g4, 0x579B468A;              // -> WMAC rate index 4..11, one nibble per (RATE & 7)
+    sl g2, g2, 29;                  // RATE & 7 (R1 = bit 0; R4 = 1 for every legal rate)
+    sr g2, g2, 27;
+    sr g2, g4, g2;
+    cmp g5, 0;
+    mv g3, 0;
+    mv.ne g3, g7;                   // o_open = 1: reported, and the frame will be decoded
+    add g0, 400;
+    add g1, g1, g0;                 // te = ts + 400 + 80 N_SYM
+    and g2, 15;
+    sub g0, g1, g0;                 // ts
+    jsr _wmac_sig;                  // (ts g0, te g1, rate g2)
+    st W(W_OWN_TE), g1;
+    st W(W_O_OPEN), g3;
+    ld g0, W(W_TMP);    rts;
+    st W(W_OWN), 1;                 // (nothing in wmac_sig's handlers reads it)
+    nop;
+    .size _wifi_rx_sig_hook, . - _wifi_rx_sig_hook
+#else
+// ---------------------------------------------------------------------------------------------
+// wsb_push (802.11b variant): the receive side in front of the DSSS receiver = the head of the front end's
+// wfe_push (kernels/wifi_fe/src/wfe_ctl.sx), same kernels, same arithmetic, same state words (wfe_s): exact chunk
+// sums -> DC estimate (first chunk D = S, then D += (S - D) >> 6) -> RING[(nw - ring_base) & 511 ..] = x - dc.
+// Also sets the segment's work budget for the DSSS receiver. Clobbers g0..g7, a0..a2.
+    .type wsb_push, @function
+wsb_push:
+    mv a0, _wfe_s + WS_DRES;
+    jsr _wfe_csum;                  // (out a0, x a1, lines g0): exact chunk sums (F32 pair)
+    mv a1, _wr_out;
+    mv g0, 4;
+    ld g0, _wfe_s + WS_DRES;
+    ld g5, _wfe_s + WS_DRES + 2;
+    jsr _wfe_f2fix;                 // (b g0, k g1) -> g0; clobbers g1..g4
+    mv g1, 15;
+    nop;
+    mv g6, g0;                      // Sr
+    jsr _wfe_f2fix;
+    mv g0, g5;
+    mv g1, 15;
+    ld g1, _wfe_s + WS_DR;
+    ld g2, _wfe_s + WS_DI;
+    ld g7, _wfe_s + WS_DCINIT;
+    mv g5, g0;                      // Si
+    ld g3, W(W_NW);
+    ld g4, W(W_RING_BASE);
+    sub g0, g6, g1;
+    sr.s g0, g0, 6;
+    add g1, g1, g0;                 // Dr += (Sr - Dr) >> 6
+    sub g0, g5, g2;
+    sr.s g0, g0, 6;
+    add g2, g2, g0;
+    cmp g7, 0;
+    mv g7, 1;
+    mv.eq g1, g6;                   // first chunk: D = S
+    mv.eq g2, g5;
+    st _wfe_s + WS_DR, g1;
+    st _wfe_s + WS_DI, g2;
+    st _wfe_s + WS_DCINIT, g7;
+    add g1, 64;
+    add g2, 64;
+    sr.s g1, g1, 7;                 // dcr = (Dr + 64) >> 7
+    sr.s g2, g2, 7;
+    mv g7, 0x8000;
+    abs g5, g1;
+    abs g6, g2;
+    cmp g1, 0;
+    sub g3, g3, g4;                 // nw - ring_base
+    or.gt g5, g5, g7;               // sm16(-dcr) = |dcr| | (dcr > 0 ? 0x8000 : 0)
+    cmp g2, 0;
+    sl g3, g3, 23;
+    or.gt g6, g6, g7;
+    sr g3, g3, 22;                  // halfword offset of ring slot (nw - ring_base) & 511
+    sl g6, g6, 16;
+    or g5, g5, g6;
+    mv g4, _wfe_RING;
+    add g3, g3, g4;
+    mv a2, _wfe_WB + 64;            // ALPHA: one word in a vector-aligned line (the front end's ALPHA_S)
+    mv g0, WRX_BUDGET;
+    st [a2 + 0], g5;
+    st _wrt_left, g0;               // this segment's work budget (the DSSS receiver's)
+    mv a0, g3;
+    mv a1, _wr_out;
+    jmp _wfe_addsc;                 // (y a0, x a1, alpha a2, lines g0): RING[..] = x + alpha
+    mv g0, 4;
+    nop;
+    .size wsb_push, . - wsb_push
+#endif
+
+// ---------------------------------------------------------------------------------------------
+// void wsta_init(uint32_t seed /* g0 */, t80_0 /* g5 */, lead /* g6 */): t80_0 and lead are assembly-only arguments
+// (the pump's rx_restart; a C caller sets wsta.t80_0 / wsta.lead after the call)
+#if WSTA_M4BOOT || WSTA_LDIMG
+// (one-shot lifecycle / -DWSTA_LDIMG=1: the station's state at the start is the DMEM image the loader wrote, described
+// in src/wsta_ldimg.sx; no wsta_init)
+    .type dsss_restart, @function
+#else
+    .global _wsta_init
+    .type _wsta_init, @function
+_wsta_init:
+    mv a0, _wsta;
+    set.loop W_WORDS, 1;
+    mv g1, 0;
+    st [a0]+2, g1;                                          loop_begin; loop_end;
+    mv a0, _wsta_sb;
+    set.loop SB_WORDS, 1;
+    mv g3, 0x1000;                  // WSTA_DSSS_REC
+    st W(W_T80_0), g5;              // (the platform's tie of the rx index to its clock: after the clear)
+    st [a0]+2, g1;                                          loop_begin; loop_end;
+    mv a0, _wmac_cfg;               // IFS 0: TX disarmed until the host config lands
+#if WMAC_M4TX
+    set.loop WMAC_CFG_WORDS + WSTA_TXC_WORDS, 1;    // (+ the M4's TX command: SEQ 0)
+#else
+    set.loop WMAC_CFG_WORDS, 1;
+#endif
+    mv g4, 15;                      // the first segment asks for the host config
+    st W(W_LEAD), g6;               // (the platform's TX lead)
+    st [a0]+2, g1;                                          loop_begin; loop_end;
+#if WSTA_PHY_B
+    st _wfe_s + WS_DCINIT, g1;      // the DC estimate starts over
+#endif
+    jsr _wmac_init;                 // (seed g0, now g1 = 0; it writes the MAC state only)
+    st _wsta_drec + 2 * 3, g3;
+    st W(W_CFG_CNT), g4;
+#if !WSTA_PHY_B
+    jsr _wifi_rx_init;
+    mv g0, WX_DEC_FLAGS;
+    nop;
+#endif
+#if WSTA_PHY_B
+    jsr _wifi_tx_init;              // (the TX engine before the DSSS restart: independent state)
+    nop;
+    nop;
+#else
+    jsr _wifi_tx_init_p;            // (the TX engine before the DSSS restart: independent state; its first two ops in
+    mvip g1, 0x13, -1;              //  the slots: VCPU_DMEM_BYTES)
+    mv g2, _wtx_ipb;
+#endif
+    ld g5, W(W_NW);                 // (dsss_restart's nw: read at its fifth op)
+// (falls through into dsss_restart: one function for the linker, so the two stay together)
+
+#endif
+// ---------------------------------------------------------------------------------------------
+// dsss_restart: DSSS sample 0 = a slot-0 sample of the front end's ring at or before W_NW.
+// g5 = W_NW (the caller's: loaded in its call's delay slots). Returns g0 = W_NW - the new W_DSSS_BASE (the samples
+// since DSSS sample 0, wds_push's argument) and flags eq (cmp 0, 0). Clobbers g1..g3, g6; keeps g4, g5, g7.
+dsss_restart:
+#ifdef WDS_RING_ADDR
+// (the DSSS receiver's init inline: its ring, PSDU buffer and size are constants of this image, -DWDS_RING_ADDR ...)
+    ld g1, W(W_RING_BASE);
+    ld g2, W(W_OWN);
+    mv g3, 0;
+    st DS(6), g3;                   // S_SDUMP
+    st DS(8), g3;                   // S_D
+    st DS(32), g3;                  // S_PH
+    st DS(WD_S_ST), g3;
+#ifdef WDS_GATE_FIX
+    st DS(94), g3;                  // S_GATE (adversarial fix: a restart starts a new time base)
+#endif
+    sub g1, g5, g1;
+    sl g1, g1, 23;
+    sr g1, g1, 23;                  // (nw - ring_base) & 511
+    sub g6, g5, g1;
+    st FRM(WD_FR_SEQ), g3;
+    st W(W_DSSS_BASE), g6;
+    sub g0, g5, g6;
+    cmp g2, 2;
+    st W(W_D_SIG), g3;
+    st W(W_D_SEQ), g3;
+    mv.eq g2, g3;
+    cmp g3, 0;  rts;                // (flags eq at the return: wsta_segment's push runs)
+    st W(W_OWN), g2;
+#else
+    ld g1, W(W_RING_BASE);
+#if WSTA_M4BOOT
+    nop;                            // (the load's distance to the sub; wds_init takes no arguments here)
+    nop;
+#else
+    mv g0, WSTA_RXMAX;
+    mv a0, _wfe_RING;
+    mv a1, _wsta_dpsdu;
+#endif
+    sub g1, g5, g1;
+    sl g1, g1, 23;
+    sr g1, g1, 23;                  // (nw - ring_base) & 511
+    sub g6, g5, g1;
+    jsr _wds_init;                  // (ring a0, psdu a1, max octets g0): clobbers g1..g3 only; its frame seq = 0
+    st W(W_DSSS_BASE), g6;
+    ld g1, W(W_OWN);
+    mv g3, 0;
+    sub g0, g5, g6;
+    cmp g1, 2;                      // lint:ok (g1 was loaded in the call's slot: wds_init's 12 ops ran since)
+    st W(W_D_SIG), g3;
+    st W(W_D_SEQ), g3;
+    mv.eq g1, g3;
+    cmp g3, 0;  rts;                // (flags eq at the return: wsta_segment's push runs)
+    st W(W_OWN), g1;
+#endif
+    st W(W_D_REINIT), g3;
+#if WSTA_M4BOOT || WSTA_LDIMG
+    .size dsss_restart, . - dsss_restart
+#else
+    .size _wsta_init, . - _wsta_init
+#endif
+
+
+// ---------------------------------------------------------------------------------------------
+// void wsta_segment(void): one decimated segment in the platform's wr_out. Two entries: _wsta_segment (C callers:
+// the ISS harness) jumps to _wsta_segment_p with g0, g1 loaded in its slots; the pump calls _wsta_segment_p with the two loads in its call's
+// delay slots. Each entry is its own function, so the image (nobody calls _wsta_segment there) drops the first.
+    .global _wsta_segment
+    .type _wsta_segment, @function
+_wsta_segment:
+    jmp _wsta_segment_p;            // (a jump, not a fall-through: the linker keeps _wsta_segment_p only if it is
+    ld g0, W(W_NW);                 //  referenced, and places functions in its own order)
+    ld g1, W(W_RX_OFF);
+    .size _wsta_segment, . - _wsta_segment
+    .global _wsta_segment_p
+    .type _wsta_segment_p, @function
+_wsta_segment_p:                    // (g0 = W_NW, g1 = W_RX_OFF: the caller's delay slots)
+    ld g2, W(W_ST);
+    ld g3, W(W_D_KEEP);
+    ld g7, W(W_KIND);
+    mv g4, 0;
+    mv g5, 1;
+    cmp g0, g1;                     // .mi: this segment starts before the end of our TX (+ 1 us)
+    mv g6, 0;
+    mv.mi g6, g5;
+    mv.pl g1, g0;                   // else rx_off follows nw (never left behind)
+    cmp g2, WTS_PLAY;
+    st W(W_RX_OFF), g1;
+    mv.eq g6, g5;                   // no receiver work while we transmit
+    cmp g3, 0;
+    cmp g2, 0;
+    mv.ne g6, g4;                   // DSSS ACK: the receivers run on until the DSSS verdict
+    mv.eq g7, g5;                   // idle: as if an ACK
+    cmp g7, 0;
+    ld g7, W(W_RESYNC);
+    mv.eq g6, g5;                   // an own frame pending or on air: the FECU and the ring belong to the TX source
+    ld g2, SB(SB_RESYNCS);
+    cmp g6, 0;
+    cmp g7, 0;
+    jmp.eq sg_run;
+    ld g6, SB(SB_BLANK_SEGS);       // (the blanked path's; dead on sg_run)
+#if WSTA_PHY_B
+    nop;
+#else
+    ld g1, _wifi_rx_cnt + 2 * C_CHUNKS;
+#endif
+// blanked: START keeps counting (resync base); both receivers restart at the next push
+    add g0, 128;
+    st W(W_RESYNC), g5;
+    st W(W_NW), g0;
+#if !WSTA_PHY_B
+    add g1, 1;
+    st _wifi_rx_cnt + 2 * C_CHUNKS, g1;
+#endif
+    add g6, 1;
+    st SB(SB_BLANK_SEGS), g6;
+    jmp sg_tick;
+    mv g1, 0;                       // ed
+    mv g2, 0;
+sg_run:
+    jsr.ne sg_resync;               // after our own TX: both receivers restart here (and the DSSS with them)
+    add g2, 1;
+    nop;
+// (W16: no restart for a pending W_D_REINIT here any more -- the one after the OFDM push below takes it; before W16 the
+// flag was always 0 here, the L-SIG hook sets it inside that push; now a skip keeps it set through the OFDM frame)
+#if WSTA_PHY_B
+    jsr wsb_push;                   // DC removal into the ring (no OFDM receiver)
+    nop;
+    nop;
+#else
+    jsr WSTA_RXPUSH;                // (chunk a0)
+    mv a0, _wr_out;
+    nop;
+// OFDM progress (rxprog): the final PSDU octets (decoder contract, docs/STA_IMAGE.md: post.pw words final at
+// wifi_dec_out in the WSTA_RXBUF ring mapping) to the host, octets 0..11 -> the header for the MAC
+    ld g2, _wrx_frm + FO_STARTED;
+    ld g3, _wrx_frm + FO_PW;
+    ld g5, _wrx_frm + FO_LENGTH;
+#if WIFI_HT_AMPDU
+    ld g4, _wrx_frm + FO_FLAGS;
+#else
+    nop;
+#endif
+    cmp g2, 0;
+    sl g1, g3, 2;
+    sub.eq g1, g1, g1;              // octets decoded: started ? 4 pw : 0
+    cmp g1, g5;
+#if WIFI_HT_AMPDU
+    and g4, 8;                      // an A-MPDU: no header from the PSDU's start (the MAC gets a good MPDU's at the end)
+#else
+    mv g4, 0;
+#endif
+    mv.hi g1, g5;                   // <= LENGTH
+    jsr rxprog;                     // (octets g1, gate g4 = 0: the OFDM frame owns the MAC frame while it is open)
+    mv a1, _wsta + 2 * W_O_SENT;    // (rxprog reads a1 at its first op: 2 ops after this, as wsb_push's a2)
+    mv a0, WSTA_ODEC;
+#endif
+    jsr SVC_BETWEEN;            // between the two receivers: shorter gaps for the TX engine
+    ld g3, W(W_JQ_T);
+    ld g2, W(W_JQ_BUSY);
+// the DSSS receiver: skipped while it searches and an OFDM frame is demodulated (_wrt_hold != 0, kernels/wifi_dsss
+// wifi_cordic_asm.sx: it would decide none of its dumps anyway); W_D_REINIT is set instead, so it restarts at the first
+// push after the frame (docs/W16_QAM64.md: 54 Mbit/s long-frame lag 306 -> ~244 at x1.08). A pending restart (the
+// OFDM L-SIG of a push stopped a DSSS lock) waits for the end of a skip as well.
+#if WSTA_HOLD1
+    ld g1, W(W_D_REINIT);
+    ld g0, W(W_NW);
+    ld g4, DS(WD_S_ST);
+    ld g7, _wrt_hold;
+    ld g2, W(W_DSSS_BASE);
+    mv g6, 0;
+    add g0, 128;
+    cmp g7, 0;
+    mv g5, g0;                      // (dsss_restart's nw)
+    mv.ge g6, g7;                   // hold -1 (the front end's frame end): skipped once more, then 0
+    cmp g4, 0;
+    st _wrt_hold, g6;
+#else
+    ld g1, W(W_D_REINIT);
+    ld g0, W(W_NW);
+    ld g4, DS(WD_S_ST);
+    ld g7, _wrt_hold;
+    ld g2, W(W_DSSS_BASE);
+    add g0, 128;
+    cmp g4, 0;
+    mv g5, g0;                      // (dsss_restart's nw)
+#endif
+    sub.ne g7, g7, g7;              // skip = searching && hold (the flags of cmp g4, 0; dsss_restart keeps g7)
+    cmp g7, 0;
+    st W(W_NW), g0;
+    sub.ne g1, g1, g1;              // skipping: no restart yet (the flags of cmp g7, 0)
+    cmp g1, 0;
+    st W(W_D_REINIT), g7;           // skipping: restart after the frame (else 0, as dsss_restart leaves it)
+    jsr.ne dsss_restart;            // (-> g0 = samples since the new base, flags eq: the push runs)
+    cmp g7, 0;                      // (no restart: these flags reach the push's jump)
+    sub g0, g0, g2;                 // (samples written since DSSS sample 0)
+    jsr.eq DS_PUSH;             // not skipped
+    ld g1, _wrt_resv;
+    ld g2, _wrt_left;
+// DSSS frame events from the module's state. A: the header is parsed (PSDU or CCK skip): the frame's
+// end is known
+    ld g0, DS(WD_S_ST);
+    ld g1, W(W_D_SIG);
+    ld g2, DS(WD_S_RESUME);
+    ld g3, W(W_DSSS_BASE);
+    ldh g4, FRM(WD_FR_LENGTH);      // LENGTH (us)
+    ldh g5, FRM(WD_FR_STATUS + 1);  // preamble: 0 long, 1 short
+    ldh g6, FRM(WD_FR_SIGNAL);      // SIGNAL (100 kbit/s): 10, 20, 55, 110 -> WMAC rate index 0..3
+    ld g7, W(W_OWN);
+    cmp g1, 0;
+    add g2, g2, g3;
+    sub.ne g0, g0, g0;              // already reported
+    cmp g0, WD_ST_PSDU;
+    sub g2, 1;                      // te
+    jmp.lo dp_b;
+    mv g3, 192;
+    sr g3, g3, g5;                  // PLCP us: 192 long, 96 short (g5 = the preamble flag, 0 / 1)
+    ld g5, FRM(WD_FR_SEQ);
+    add g4, g4, g3;
+    mpy g4, 20;
+    mv g3, 1;
+    st W(W_D_SIG), g3;
+    sl g5, g5, 1;
+    add g5, 3;                      // the PSDU slot key 2 seq + 1 of the record this frame will be (seq + 1)
+    st W(W_D_POFF), g5;
+    st W(W_D_SENT), g1;             // (0: D_SIG was)
+    cmp g7, 1;
+    sub g0, g2, g4;                 // ts
+    jmp.eq dp_b;                    // an OFDM frame owns the MAC frame
+    mv g1, g2;
+    mv g3, 2;
+    ff1 g2, g6;                     // top bit 3, 4, 5, 6
+    sub g2, 3;
+    jsr _wmac_sig;                  // (ts g0, te g1, rate g2)
+    st W(W_OWN_TE), g1;
+    st W(W_OWN), g3;
+// B: DSSS progress (rxprog): the final octets of a reported frame to the host, octets 0..11 -> the header for the
+// MAC (if the DSSS owns the MAC frame and its PSDU is running)
+dp_b:
+    ld g4, DS(WD_S_NOCT);
+    ld g5, DS(WD_S_CNT);
+    ld g2, DS(WD_S_ST);
+    ld g6, W(W_OWN);
+    mv a1, _wsta + 2 * W_D_SENT;
+    mv a0, _wsta_dpsdu;
+    sl g4, g4, 3;
+    sub g4, g4, g5;
+    sr g1, g4, 3;                   // PSDU octets decoded (PSDU / SKIP)
+    xor g2, WD_ST_PSDU;
+    jsr rxprog;
+    xor g6, 2;
+    or g4, g2, g6;                  // 0: the PSDU is running and the DSSS owns the MAC frame
+// C: a frame finished: the verdict for the MAC, the raw record for the host
+    ld g0, FRM(WD_FR_SEQ);
+    ld g1, W(W_D_SEQ);
+    ld g2, W(W_D_SIG);
+    ld g3, W(W_OWN);
+    ldh g4, FRM(WD_FR_STATUS);      // status
+    ldh g5, FRM(WD_FR_NOCT + 1);    // fcs_ok
+    mv g6, 0;
+    cmp g0, g1;
+    mv g7, 1;
+    jmp.eq sg_ed;
+    st W(W_D_SEQ), g0;
+    cmp g4, WD_DECODED;
+    mv g0, 0;
+    mv.eq g0, g5;                   // ok = decoded && FCS ok
+    mv g1, g3;
+    xor g1, 2;
+    cmp g2, 0;
+    st W(W_D_SIG), g6;
+    mv.eq g1, g7;                   // 0: reported and the DSSS's frame
+    st W(W_D_KEEP), g6;
+    cmp g1, 0;
+    mv g1, 0;
+    mv.eq g3, g6;
+    jsr.eq _wmac_end;               // (ok g0, level g1, w a0)
+    st W(W_OWN), g3;
+    mv a0, _wsta_dpsdu;
+    ld g3, W(W_DSSS_BASE);
+    ldh g1, FRM(WD_FR_NOCT);        // n_octets (0 unless decoded)
+    mv g0, _wsta_drec;              // the record: the frame words are wds_FR itself (no copy: it follows the header
+    st W(W_TMP + 1), g0;            // in DMEM, see the data below; ptail keeps W_TMP + 1)
+    st _wsta_drec + 2 * 1, g3;
+    st W(W_TMP + 3), g1;            // (ptail's octets)
+    jsr ptail;                      // the PSDU's last chunks (octets in W_TMP + 3)
+    mv a0, _wsta_dpsdu;
+    mv a1, _wsta + 2 * W_D_SENT;
+    jsr mirror;                     // (the record in W_TMP + 1)
+    nop;
+    nop;
+// the energy of the last search dump (F32 bits: monotone as an integer) while the DSSS searches
+sg_ed:
+    ld g2, _wds_IO + WD_AF_T;
+    mv g1, 0;
+// tick: g1 = 0, g2 = the energy to report if the DSSS searches (0 for a blanked segment)
+sg_tick:
+    ld g7, DS(WD_S_ST);
+    ld g3, W(W_OWN);
+    ld g4, W(W_O_OPEN);
+    ld g5, W(W_OWN_TE);
+    cmp g7, 0;
+    ld g0, W(W_NW);
+    mv.eq g1, g2;
+#if WSTA_PHY_B
+    mv g6, 0;                       // (no OFDM front end: carrier sense is the DSSS lock)
+#else
+    ld g6, _wfe_s + WS_STATE;
+#endif
+    mv g2, g3;
+    xor g2, 1;
+    or g4, g4, g2;                  // 0: an OFDM frame owns the MAC frame and is not being decoded (skipped)
+    cmp g0, g5;                     // .pl: it is over
+    mv g2, 1;
+    mv.mi g4, g2;
+    cmp g4, 0;
+    mv g5, 0;
+    mv.eq g3, g5;                   // a skipped OFDM frame is over: nobody owns the MAC frame
+// carrier sense (W14, docs/W14_SILICON_CCA.md): the front end is not searching, or the DSSS receiver is past its SFD,
+// or it is locked (LOCK) and looks like a preamble: its first block (S_CNT < WSTA_CS_PRE bits), or the last 16
+// descrambled bits all equal (the SYNC field: ones for the long preamble, zeros for the short one). A lock on noise or
+// on OFDM energy (silicon: ~390 per second, each up to 176 us, 7 % of all time) no longer holds the backoff after its
+// first block. Status block word 11 counts the segments with carrier sense busy.
+    ld g4, DS(WD_S_V);
+    ld g5, DS(WD_S_CNT);
+    mv a3, _wsta_sb + 2 * SB_CS_BUSY;
+    mv g2, 1;
+    sr.s g4, g4, 16;                // the last 16 descrambled bits: 0 or -1 if they are all equal
+    cmp g5, WSTA_CS_PRE;
+    add g4, 1;
+    sub.lo g4, g4, g4;              // the lock's first block: as a preamble
+    mv g5, 0;
+    cmp g4, 2;
+    cmp g7, WD_ST_LOCK;
+    mv.lo g5, g2;                   // 1: a preamble (flags of cmp g4, 2)
+    ld g4, [a3 + 0];
+    mv.eq g7, g5;                   // LOCK: busy only as a preamble (flags of cmp g7)
+    or g2, g6, g7;                  // carrier sense
+    cmp g2, 0;
+    mv g5, 1;
+    add.ne g4, g4, g5;              // busy segments
+    st [a3 + 0], g4;
+    jsr _wmac_tick;                 // (now g0, ed g1, cs g2)
+    st W(W_OWN), g3;
+    st SB(SB_NW), g0;               // (the rx index: the VSPA's heartbeat in the status block)
+#if WMAC_M4STG
+// (M4STG draft) the refresh also brings the M4's stage block: not while a response is armed or anything is on air (the
+// ARM handler writes the CTS / ACK word 0 and its FCS into the stage block's PSDU) -- the count waits at 15
+    ld g3, W(W_CFG_CNT);
+    ld g4, _wmac_s + 2 * WMAC_S_ACK;
+    ld g5, W(W_ST);
+    mv g0, _wmac_cfg;               // (mir_tail's job {g0, g1 + g6, g2}: dead on the other path)
+    mv g2, (WMAC_CFG_WORDS + WSTA_TXC_WORDS + WSTA_X_ALL) << 2;
+    mv g6, 0;
+    add g3, 1;
+    and g3, 15;                     // (the count is < 16: the low-halfword mask is the whole word)
+    or g4, g4, g5;                  // != 0: busy
+    cmp g4, 0;
+    mv g5, 15;
+    mv.eq g5, g4;                   // the count to keep if it wrapped: 15 while busy (try again), else 0
+    or g4, g4, g3;                  // 0: wrapped and not busy: refresh
+    cmp g3, 0;
+    cmp g4, 0;
+    mv.eq g3, g5;                   // (the flags of cmp g3, 0)
+    st W(W_CFG_CNT), g3;
+#else
+    ld g3, W(W_CFG_CNT);
+    mv g0, _wmac_cfg;               // (mir_tail's job {g0, g1 + g6, g2}: dead on the other path)
+#if WMAC_M4TX
+    mv g2, (WMAC_CFG_WORDS + WSTA_TXC_WORDS) << 2;
+#else
+    mv g2, WMAC_CFG_WORDS << 2;
+#endif
+    mv g6, 0;
+    add g3, 1;
+    and g3, 15;                     // (the count is < 16: the low-halfword mask is the whole word)
+    cmp g3, 0;
+    st W(W_CFG_CNT), g3;
+#endif
+    jsr.eq mir_tail;                // every 16 segments: host config words 0..25 in, the status block out
+    mv g1, 0;
+    nop;
+// a TX action waits and the engine is idle: open the own frame. Here and nowhere else: the receivers are not
+// inside a push, and from the next segment on they are blanked (the PSDU lands in their sample ring).
+    ld g5, W(W_TXQ);
+    ld g6, W(W_ST);
+#if WMAC_M4TX
+    ld g1, _wmac_rq + 2 * WMAC_R_OFF0;      // (the open's; wtf_abort keeps g1) this attempt's PSDU: byte offset in the window
+#else
+    ld g1, W(W_Q_OFF);              // (the open's; wtf_abort keeps g1)
+#endif
+    nop;
+    xor g5, 1;
+    or g6, g6, g5;                  // 0: idle and a TX action waits
+    cmp g6, 0;
+    nop;
+    jmp.ne ret;
+    nop;
+    nop;
+// txsrc_open: the FECU from the receivers (reset + throw-away command), then the PSDU of this attempt into the
+// PSDU buffer by one job
+#if !WSTA_PHY_B
+    jsr _wtf_abort_p;
+    mv g0, 0;                       // (its first op)
+    nop;
+#endif
+#if WMAC_M4TXJ
+// (M4TXJ, docs/PH3.md) the M4's job: from window offset TXC word 8 (= the PSDU - 32 octets: DSSS has its six PLCP words
+// there, the M4 wrote them; OFDM ignores them) TXC word 9 bytes | WJ_DESC (8-byte multiple: the 32 octets, the PSDU and
+// its 9 zero words; <= the PSDU buffer + 32) to the PSDU buffer - 32 octets: both ends 32-byte aligned (DMA rule)
+    ld g2, W(W_Q_T20);
+    ld g3, _wmac_rq + 2 * WMAC_R_N0;
+    mv g5, 0;
+    mv g6, WTS_FETCH;
+    st W(W_TXQ), g5;
+    st W(W_KIND), g5;
+    st W(W_D_LANDED), g5;
+#if WSTA_ATX
+    st W(W_APOS), g5;               // (the stream: the first job brings octets 0..1087, the refills from 1024)
+#endif
+    st W(W_T20), g2;
+    st W(W_ST), g6;
+    jmp jq_put;
+    mv g2, g3;
+    mv g0, _wfe_RING + WSTA_PSDU_HW - 16;
+#else
+    ld g2, W(W_Q_T20);
+    ld g3, _wmac_rq + 2 * WSTA_RQ_LEN_;
+    mv g4, WSTA_PSDU_MAX_;
+    mv g5, 0;
+    mv g6, WTS_FETCH;
+    st W(W_TXQ), g5;
+    cmp g3, g4;
+    st W(W_KIND), g5;
+    mv.hi g3, g4;                   // (the host's limit is lower: this only protects DMEM)
+    st W(W_D_LANDED), g5;
+    st W(W_T20), g2;
+    st W(W_ST), g6;
+    st W(W_D_LEN), g3;
+    add g3, 7 + 4 * WSTA_PSDU_PAD_W;    // the host's zero pad comes along (kernels/wifi_tx_fecu WTF_SUPPLIER_PAD); 8-byte multiple
+    sr g3, g3, 3;
+    sl g2, g3, 3;
+    jmp jq_put;
+    bset g2, g2, WJ_DESC_B;
+    mv g0, _wfe_RING + WSTA_PSDU_HW;
+#endif
+sg_resync:                          // g0 = nw, g2 = resyncs + 1, g4 = 0
+    st W(W_RESYNC), g4;
+    st W(W_RING_BASE), g0;
+#if WSTA_PHY_B
+    st _wfe_s + WS_DCINIT, g4;      // the DC estimate starts over, as the front end's re-init does
+    st W(W_O_OPEN), g4;
+    mv g5, g0;
+    jmp dsss_restart;
+    st SB(SB_RESYNCS), g2;
+    st W(W_OWN), g4;
+#else
+    jsr _wifi_rx_resync;
+    st W(W_O_OPEN), g4;
+    st SB(SB_RESYNCS), g2;
+    jmp dsss_restart;
+    st W(W_OWN), 0;                 // (before dsss_restart reads it)
+    ld g5, W(W_NW);
+#endif
+    .size _wsta_segment_p, . - _wsta_segment_p
+
+// ---------------------------------------------------------------------------------------------
+// void wsta_service(void): every idle pass of the pump, between the receivers, every front-end yield. Two entries,
+// as wsta_segment: _wsta_service (C callers) jumps there with g3, g2 loaded in its slots; the image's callers (wsta_segment, the
+// pump's pl_tail) enter _wsta_service_p with those two loads in their jump's delay slots.
+    .global _wsta_service
+    .type _wsta_service, @function
+_wsta_service:
+    jmp _wsta_service_p;
+    ld g3, W(W_JQ_T);
+    ld g2, W(W_JQ_BUSY);
+    .size _wsta_service, . - _wsta_service
+    .global _wsta_service_p
+    .type _wsta_service_p, @function
+#if WSTA_FIRE
+_wsta_service_p:                    // (g2 = W_RDK, the pending reads with a completion action: the caller's delay slot)
+    mvip g1, 0x32, 0x200;           // DMA_COMP_STAT, channel 9 (the platform's register: a draft for the size)
+    ld g6, W(W_D_LANDED);
+    cmp g2, 0;
+    mv g7, 0;
+    jmp.eq sv_eng;                  // no read with an action is pending
+    cmp g1, 0;
+    mv g4, 0x200;
+    jmp.eq sv_eng;                  // not landed yet
+    btst g2, 1;                     // DESC: the PSDU of the own frame has landed
+    btst g2, 0;                     // HDR: the TX request header is in wmac_rq
+    mvip 0x32, g4, g4;              // clear the completion bit
+    mv.ne g6, 1;
+    st W(W_JQ_BUSY), g7;            // (W_RDK)
+    jsr.ne _wmac_req_p;
+    st W(W_D_LANDED), g6;
+    ld g1, _wmac_rq + 2 * WMAC_R_MAGIC;
+#else
+_wsta_service_p:                    // (g3 = W_JQ_T, g2 = W_JQ_BUSY: the caller's delay slots)
+    ld g4, W(W_JQ_H);
+    mv g5, _wsta + 2 * W_JQ;
+    nop;
+    add g6, g3, g2;                 // the next job to start
+    cmp g4, g3;
+// host jobs: one in flight. wsta_xfer(next job or 0, busy) answers 1 when the job in flight (if any) is done
+// and the next one (if any) is started
+    sl g7, g6, 29;
+    jmp.eq sv_eng;                  // nothing queued and nothing in flight
+    sr g7, g7, 26;
+    cmp g4, g6;
+    add g7, g7, g5;
+    sub.eq g7, g7, g7;              // nothing to start
+    jsr _wsta_xfer;                 // (job a0, busy g0) -> 1: done / started (a platform function: not inlined,
+    mv g0, g2;                      //  the ISS harness has its own)
+    mv a0, g7;
+    ld g1, W(W_JQ_T);
+    ld g2, W(W_JQ_BUSY);
+    ld g3, W(W_JQ_H);
+    ld g6, W(W_D_LANDED);
+    mv g5, _wsta + 2 * W_JQ + 4;    // word 2 of job 0
+    cmp g0, 0;
+    sl g4, g1, 29;
+    jmp.eq sv_eng;                  // still in flight (or no host window)
+    sr g4, g4, 26;
+    add g5, g5, g4;
+    ld g4, [g5 + 0];                // bytes | flags of the job that was in flight
+    add g1, g1, g2;                 // t += busy
+    mv g7, 0;
+    sub g3, g3, g1;                 // jobs left: the first of them is in flight now
+    cmp g2, 0;
+    st W(W_JQ_T), g1;
+    mv.eq g4, g7;                   // none was in flight: nothing completes
+    cmp g3, 0;
+    mv g7, 1;
+    mv.eq g7, g3;
+    st W(W_JQ_BUSY), g7;
+    mv g7, 1;
+#if WMAC_M4TX
+    btst g4, WJ_DESC_B;
+    nop;
+    mv.ne g6, g7;                   // the PSDU of the own frame has landed
+    st W(W_D_LANDED), g6;
+#else
+    btst g4, WJ_DESC_B;
+    btst g4, WJ_HDR_B;
+    mv.ne g6, g7;                   // the PSDU of the own frame has landed
+    jsr.ne _wmac_req_p;             // the TX request header is in wmac_rq
+    st W(W_D_LANDED), g6;
+    ld g1, _wmac_rq + 2 * WMAC_R_MAGIC;     // (its first op; harmless when not taken: sv_eng reloads g1)
+#endif
+#endif  /* WSTA_FIRE */
+// the TX engine
+sv_eng:
+    ld g0, W(W_ST);
+    ld g1, W(W_D_LANDED);
+    ld g4, _wmac_rq + 2 * WMAC_R_FLAGS;     // (sv_fetch's arguments: loaded on every path, used on one)
+#if !WTF_M4PAR
+    ld g3, _wmac_rq + 2 * WSTA_RQ_PHY_;
+#endif
+    ld g7, W(W_GO);
+    mv g2, g0;
+    xor g2, WTS_FETCH;
+    mv g6, g0;
+    or g2, g2, g1;                  // 0: waiting for the head of an own frame
+    xor g6, WTS_READY;
+    cmp g2, 0;
+    or g6, g6, g7;                  // 0: READY, not allowed to start yet (an ACK armed at a header waits for its
+                                    // verdict through the whole frame: no clock read on every pass, ~40 cycles each)
+    sub.eq g0, g0, g0;              // ... which is as good as idle (the flags of cmp g2, 0)
+    cmp g6, 0;
+#if WTF_M4HEAD
+    nop;
+    sub.eq g0, g0, g0;              // (sv_fetch sets GO with READY: PLAY and an own frame are never stopped here)
+    cmp g0, 0;
+    cmp g0, WTS_READY;
+    jmp.eq ret;                     // idle
+    nop;
+    nop;
+    jsr.lo sv_fetch;                // own frame: its head has landed: open it, READY, go
+    nop;
+    mv a4, _wmac_rq + 2 * WSTA_RQ_PAR;      // the frame's block (head image + bit-stage parameters, the M4's)
+#else
+    ld g5, _wmac_rq + 2 * WSTA_RQ_GAIN_;
+    sub.eq g0, g0, g0;              // (sv_fetch sets GO with READY: PLAY and an own frame are never stopped here)
+    cmp g0, 0;
+    cmp g0, WTS_READY;
+    jmp.eq ret;                     // idle
+    ld g6, _wmac_rq + 2 * (WSTA_RQ_GAIN_ + 1);
+    ld g7, _wmac_rq + 2 * (WSTA_RQ_GAIN_ + 2);
+    jsr.lo sv_fetch;                // own frame: its head has landed: open it, READY, go
+    ld g0, W(W_D_LEN);
+    mv a1, _wsta_head;
+#endif
+    jsr _wsta_now80;
+    nop;
+    nop;
+    ld g1, W(W_ST);
+    ld g3, W(W_T20);
+    ld g4, W(W_T80_0);
+    ld g5, W(W_LEAD);
+    ld g6, W(W_KIND);
+    ld g7, W(W_NSLOTS);
+    cmp g1, WTS_PLAY;
+    st W(W_TMP), g0;                // now
+    jmp.eq sv_play;
+    sl g3, g3, 2;
+    add g4, g4, g3;
+    sub g4, g4, g5;                 // (READY and allowed: GO was tested above)
+    sub g1, g4, g0;                 // pad: post at now + pad puts the first sample on air at t20
+// tx_start: READY and allowed to start. Post at the first pass where the pre-pad fits the zero block
+// (<= 6.4 us early); a late ACK is dropped past its limit, an own frame starts late.
+    mv g2, LATE_OFDM;
+    cmp g7, 20;
+    mv g3, LATE_DSSS;
+    mv.hi g2, g3;
+    add g2, g2, g1;                 // < 0: later than the limit
+    cmp g6, 0;
+    mv g3, 0;
+    mv.eq g2, g3;                   // own frame: no limit
+    cmp g1, PADMAX;
+    cmp g2, 0;
+    jmp.gt ret;                     // not yet
+    ld g5, SB(SB_ACK_DROP);         // (ts_drop's)
+    mv g4, g1;
+    jmp.lt ts_drop;
+    cmp g1, 0;
+    st SB(SB_PAD_LAST), g1;
+    mv.lt g4, g3;                   // p = max(pad, 0): post first, book-keep afterwards
+    add g0, g0, g4;                 // the first waveform sample's post time
+    st W(W_TMP), g0;
+    sub g0, SLOT80;
+#if PADMAX > ZERO80
+#error "the pre-pad is one zero command (p <= PADMAX <= ZERO80)"
+#endif
+    cmp g4, 0;
+    st W(W_DUE), g0;
+    jsr.ne _wsta_dac;               // (src a0, n80 g0): the zero command, p (<= PADMAX = ZERO80)
+    mv g0, g4;
+    mv a0, _wsta_zero;
+    jsr tx_post2;                   // slot 0 (pre-rendered)
+    ld g1, W(W_POSTED);
+    ld g2, W(W_DUE);
+    ld g2, W(W_KIND);               // (also wmac_txs's is_ack)
+    ld g5, SB(SB_ACKS);
+    ld g6, SB(SB_TX_FRAMES);
+    mv g3, WTS_PLAY;
+    cmp g2, 0;
+    mv g4, 1;
+    add.ne g5, g5, g4;
+    add.eq g6, g6, g4;
+    st W(W_ST), g3;                 // slot 1 follows from the play loop once slot 0 plays (W_DUE): the DAC channel
+    st SB(SB_ACKS), g5;             // holds TWO commands (silicon 2026-11-23), the pre-pad and slot 0 are those two
+    st SB(SB_TX_FRAMES), g6;
+    ld g0, W(W_TMP);
+    ld g4, W(W_LEAD);
+    ld g3, W(W_T80_0);
+    ld g6, W(W_NW);
+    ld g1, W(W_NSLOTS);
+    add g0, g0, g4;
+    sub g0, g0, g3;                 // t80 - t80_0: 4 rx mod 2^32 -- the rx index itself is 32 bits wide, so it is
+    sl g7, g6, 2;                   // taken relative to nw: rx = nw + (t80 - t80_0 - 4 nw) / 4 (signed; a plain
+    sub g0, g0, g7;                 // ">> 2" gave a 30-bit index: the ACK wait broke 53.7 s after RX on, W6 tput)
+    jmp _wmac_txs;                  // (first sample on air: rx index g0, slots g1, is_ack g2)
+    sr.s g0, g0, 2;
+    add g0, g0, g6;
+ts_drop:                            // (g5 = SB_ACK_DROP, loaded in a delay slot on the way)
+    jmp tx_stop;                    // (READY: forgotten)
+    add g5, 1;
+    st SB(SB_ACK_DROP), g5;
+
+// tx_post2: post the slot rendered last (g1 = W_POSTED, g2 = W_DUE loaded in the call's delay slots).
+tx_post2:
+    mv g3, _wsta_dacbuf;
+    mv g4, 2 * SLOT80;
+    btst g1, 0;
+    add g1, 1;
+    add.ne g3, g3, g4;
+    add g2, SLOT80;
+    st W(W_POSTED), g1;
+    mvS a0, g3;
+    jmp _wsta_dac;                  // (src a0, n80 g0)
+    st W(W_DUE), g2;
+    mv g0, SLOT80;
+
+// playing: the buffer of the slot before the last is free once that slot has been played (W_DUE)
+sv_play:
+    ld g2, W(W_POSTED);
+    ld g3, W(W_NSLOTS);
+sp_loop:                            // (g2 = W_POSTED, g3 = W_NSLOTS: loaded by the jump into it)
+    ld g0, W(W_TMP);
+    ld g1, W(W_DUE);
+    ld g4, W(W_CANCEL);
+    ld g5, W(W_STG);                // (W_ABEG: an OFDM ACK's pending FECU stream)
+    cmp g2, g3;                     // .hi: everything is queued
+    cmp g0, g1;                     // .mi: the next buffer is not free yet
+    jmp.hi sp_end;
+    ld g6, _wtx_s + WX_S_NB;
+    mv g7, 1;
+    jmp.mi ret;
+    cmp g2, g3;
+#if WSTA_PHY_B
+    mv g5, g4;                      // (every frame is DSSS: wifi_tx_slot pulls its code words, nothing to feed)
+#else
+    mv g1, 1;                       // (DSSS: wifi_tx_slot pulls its code words itself, -DWTX_DSSS_PULL=1)
+// txsrc_feed: a frame slot (own frame or ACK, not cancelled) takes its input from the TX bit stage: OFDM one lane
+// vector per DATA slot (slot >= 5); an OFDM ACK opens its FECU stream at its L-SIG slot (4: ack_begin)
+    mv.hs g4, g7;                   // the flush slot: none
+#if WSTA_HTTX
+    sr g0, g6, 2;                   // (make STA_HTTX=1, docs/HT_TX.md) an HT frame (wifi_tx's N_BPSC + 16): DATA from slot 9
+    mv g3, 0;                       //   (HT-SIG1 / 2, HT-STF and HT-LTF need no input: the M4's TX command, the table)
+    and g0, 4;
+    add g0, 5;
+    cmp g2, g0;
+#else
+    mv g3, 0;
+    cmp g2, 5;
+#endif
+    cmp g6, 0;                      // .eq: DSSS
+    mv.lo g3, g7;                   // OFDM: nothing before slot 5 ...
+    mv.ne g1, g3;                   // ... DSSS: nothing
+    mv g0, _wtf_symbol_p;           // (out a0 = &wtx_s.base: wifi_tx maps the FECU buffer in place, idx 0)
+    mv a0, _wtx_s;
+    or g1, g1, g4;
+    xor g2, 4;
+    cmp g5, 0;
+    mv g6, 0;
+    mv.eq g2, g7;                   // no OFDM ACK stream pending: no
+    cmp g2, 0;
+    ld g3, W(W_NSLOTS);
+    mv.eq g1, g4;                   // the OFDM ACK's L-SIG slot (posted 4): open its FECU stream (unless cancelled)
+    mv.eq g0, ack_begin;
+    cmp g1, 0;
+    ld g5, W(W_CANCEL);
+    jmp.ne sp_go3;                  // nothing to feed
+    ld g2, W(W_POSTED);
+    nop;
+    jsr g0;                         // (out a0) -> 1; -1: the FECU is still busy with this symbol
+    st _wtx_s + WX_S_IDX, g6;
+    nop;
+    cmp g0, 1;
+    ld g5, W(W_CANCEL);
+    jmp.lt ret;                     // try again at the next pass
+#if WSTA_ATX
+    ld g1, _wtf_s;                  // (atx_fill's; it reloads g5, g2, g3) the bit stage's cursor (WTF_S_X = word 0)
+    ld g7, _wmac_rq + 2 * ATX_LEFT;
+#if WSTA_INL
+    ld g6, W(W_APOS);
+// ---- atx_fill inline (WSTA_INL; its first op after the next: g1's load 4 ops back, as the call's slots had it)
+    mv g3, ATX_D0 + 512;
+    sr g0, g1, 4;                   // (atx_fill's first op) the cursor's halfword
+    sub g5, g0, g3;                 // d - 512, d = the cursor's halfword offset in the lap (bit 8: its half)
+    cmp g5, 32;                     // d in the guard (512..543)
+    sr g4, g6, 1;
+    sub.lo g1, 16 * 512;            // the cursor one lap back
+    st _wtf_s, g1;
+    xor g4, g4, g5;                 // bit 8: the cursor left the half the next refill writes
+    cmp g6, g7;
+    sr g0, g6, 1;
+    sub.hs g4, g4, g4;              // the stream is fetched: no refill
+    ld g1, _wmac_rq + 2 * ATX_SRC;
+    btst g4, 8;
+    or g0, -512;                    // the half to refill - 512 halfwords: -512 (H0) or -256 (H1) (bits 0..7 of W_APOS / 2: 0)
+    jmp.eq iatx_fill_af_ret;
+    sr.s g2, g0, 2;                 // -128 (H0) or -64 (H1)
+    add g1, g1, g6;                 // window offset of the stream's octet 1024 + W_APOS
+    add g0, g0, g3;                 // ATX_D0 + the half
+    add g2, 640;                    // 512 octets (H0) or 576 (H1 and its guard)
+    jsr jq_put;
+    add g6, 512;
+    st W(W_APOS), g6;
+iatx_fill_af_ret:
+    ld g5, W(W_CANCEL);
+    ld g2, W(W_POSTED);
+    ld g3, W(W_NSLOTS);
+// ---- end atx_fill
+#else
+    jsr atx_fill;
+    ld g6, W(W_APOS);
+    sr g0, g1, 4;                   // (atx_fill's first op) the cursor's halfword
+#endif
+#else
+    ld g2, W(W_POSTED);
+    ld g3, W(W_NSLOTS);
+#endif
+#endif
+sp_go3:                             // (g5 = W_CANCEL, g2 = W_POSTED, g3 = W_NSLOTS)
+    ld g7, W(W_D_KEEP);
+    mv g6, 0;
+    cmp g5, 0;
+    st W(W_CANCEL), g6;
+    mv.ne g3, g2;                   // cancel: the flush slot is the last one
+    mv.ne g7, g6;
+    jsr tx_render;                  // (it reads W_NSLOTS at its third op: the slot's store is before it)
+    st W(W_D_KEEP), g7;
+    st W(W_NSLOTS), g3;
+    jsr tx_post2;
+    ld g1, W(W_POSTED);
+    ld g2, W(W_DUE);
+    jmp sp_loop;                    // (sp_loop's first use of g2 / g3 is its fifth op)
+    ld g2, W(W_POSTED);
+    ld g3, W(W_NSLOTS);
+sp_end:                             // stop at the end of the flush slot (g0 = now, g1 = due)
+    add g1, SLOT80;
+    ld g2, W(W_T80_0);
+    ld g4, W(W_NW);
+    cmp g0, g1;
+    mv g3, 0;
+    jmp.mi ret;
+    add g1, GUARD80 + 3;
+    sl g5, g4, 2;
+    sub g1, g1, g2;
+    sub g1, g1, g5;
+    sr.s g1, g1, 2;
+    add g1, g1, g4;                 // first rx index after our TX + 1 us (32 bits: relative to nw, as above)
+    st W(W_ST), g3; rts;
+    st W(W_GO), g3;
+    st W(W_RX_OFF), g1;
+    .size _wsta_service_p, . - _wsta_service_p
+
+#if WSTA_ATX
+// atx_fill (the play loop, behind every command the bit stage issued: g1 = its cursor X, g0 = X >> 4, g6 = W_APOS, g7 =
+// TXC word ATX_LEFT): a cursor in the guard wraps by one lap (1024 octets); a cursor that entered the half the next refill does
+// not write (bit 8 of its halfword offset in the lap != bit 9 of W_APOS) has that other half refilled with the stream's
+// next 512 octets (H1: 576, its guard too), from window offset TXC word ATX_SRC + W_APOS, while W_APOS < ATX_LEFT.
+// Responses pass through: their buffers lie outside the ring (no wrap) and W_APOS >= ATX_LEFT outside an own frame (its
+// refills run ahead of its cursor, so its last one fetched the end; the M4 clears ATX_LEFT before a restart). Returns
+// g5 = W_CANCEL, g2 = W_POSTED, g3 = W_NSLOTS (the play loop's). Clobbers g0..g7.
+#if !WSTA_INL
+    .type atx_fill, @function
+atx_fill:                           // (g0 = X >> 4: the call's delay slot)
+    mv g3, ATX_D0 + 512;
+    sub g5, g0, g3;                 // d - 512, d = the cursor's halfword offset in the lap (bit 8: its half)
+    cmp g5, 32;                     // d in the guard (512..543)
+    sr g4, g6, 1;
+    sub.lo g1, 16 * 512;            // the cursor one lap back
+    st _wtf_s, g1;
+    xor g4, g4, g5;                 // bit 8: the cursor left the half the next refill writes
+    cmp g6, g7;
+    sr g0, g6, 1;
+    sub.hs g4, g4, g4;              // the stream is fetched: no refill
+    ld g1, _wmac_rq + 2 * ATX_SRC;
+    btst g4, 8;
+    or g0, -512;                    // the half to refill - 512 halfwords: -512 (H0) or -256 (H1) (bits 0..7 of W_APOS / 2: 0)
+    jmp.eq af_ret;
+    sr.s g2, g0, 2;                 // -128 (H0) or -64 (H1)
+    add g1, g1, g6;                 // window offset of the stream's octet 1024 + W_APOS
+    add g0, g0, g3;                 // ATX_D0 + the half
+    add g2, 640;                    // 512 octets (H0) or 576 (H1 and its guard)
+    jsr jq_put;
+    add g6, 512;
+    st W(W_APOS), g6;
+af_ret:
+    ld g5, W(W_CANCEL);
+    rts;
+    ld g2, W(W_POSTED);
+    ld g3, W(W_NSLOTS);
+    .size atx_fill, . - atx_fill
+#endif
+#endif
+
+// ---------------------------------------------------------------------------------------------
+// void wsta_dsss_yield(void): the DSSS receiver's yield (-DWDS_YIELD=_wsta_dsss_yield, before every work unit of
+// wds_push): while the TX engine plays, the platform's top-up (ADC read-ahead + TX service): with the DAC channel's
+// two commands (silicon) a playing ACK needs its next slot within 4 us, and the receivers run on for the verdict of
+// the frame it answers. Otherwise nothing (8 packets); in the 802.11b build the platform's reap instead (wr_reap:
+// the RX channel's completion bit is looked at before every unit, so that no two ADC reads land under one bit --
+// firmware/wifi_sta/src/wifi_sta_pump.sx). Clobbers what wr_topup clobbers.
+#ifndef WSTA_TOPUP
+#define WSTA_TOPUP _wr_topup
+#endif
+#ifndef WSTA_REAP
+#define WSTA_REAP _wr_reap
+#endif
+#ifndef WSTA_POST
+#define WSTA_POST _wr_post
+#endif
+    .global _wsta_dsss_yield
+    .type _wsta_dsss_yield, @function
+_wsta_dsss_yield:
+    ld g0, W(W_ST);
+    nop;
+    nop;
+    nop;
+    cmp g0, WTS_PLAY;
+    nop;
+    jmp.eq WSTA_TOPUP;
+    nop;
+    nop;
+#if WSTA_PHY_B
+    jmp WSTA_REAP;
+#else
+    jmp WSTA_POST;                  // (b/g: one ADC read ahead, the pump's post_read; docs/W8_OVERRUNS.md)
+#endif
+    mv g0, 4;                       // (RUN_AHEAD + 1 of the pump: wr_post's limit; wr_reap sets its own)
+    nop;
+    .size _wsta_dsss_yield, . - _wsta_dsss_yield
+
+// ---- TX source: THE SEAM (see src/wsta.c; txsrc_open is the tail of wsta_segment, txsrc_feed sits in the play
+// loop) ------------------------------------------------------------------------------------------------
+// sv_fetch = txsrc_head: the PSDU has landed (W_D_LANDED != 0, tested by the engine): the bit stage opens the
+// frame (OFDM: FECU; DSSS: software) and writes w0 and the L-SIG lane vector into wsta_head, the gain words
+// come from the request header; then the frame is opened in wifi_tx -> READY with its first block rendered, go
+    .type sv_fetch, @function
+sv_fetch:                           // (g4 flags, g3 PHY word, g5..g7 gain words, g0 = W_D_LEN, a1 = wsta_head: sv_eng)
+#if WSTA_PHY_B
+    sl g1, g3, 28;
+    mv g4, _wtf_dsss_begin;         // (every own frame is DSSS)
+#else
+    btst g4, 1;                     // WMAC_TF_DSSS
+#if WTF_M4HEAD
+    nop;
+#elif WTF_M4PAR
+    mv a2, _wmac_rq + 2 * WSTA_RQ_PAR;  // the frame's parameter block (the M4's)
+#else
+    sl g1, g3, 28;
+#endif
+    mv g4, _wtf_frame_begin;
+    mv.ne g4, _wtf_dsss_begin;
+#endif
+#if !WTF_M4PAR
+    sr g1, g1, 28;                  // OFDM: the RATE code; DSSS: 1 / 2
+    sr g2, g3, 16;                  // OFDM: the scrambler seed; DSSS: bit 0 = short preamble
+#endif
+#if !WTF_M4HEAD
+    st [a1 + 2], g5;                // gain words w1..w3 (a DSSS frame has none: wifi_tx does not read them, and
+    st [a1 + 4], g6;                // wtf_dsss_begin writes head[0] only)
+    st [a1 + 6], g7;
+#endif
+    mv g3, 1;
+    jmp tx_open_x;                  // (the bit stage g4 is final two ops before its jsr there)
+    st W(W_GO), g3;                 // an own frame goes when it is READY
+    mv a0, _wfe_RING + WSTA_PSDU_HW;
+    .size sv_fetch, . - sv_fetch
+
+#if !WSTA_PHY_B
+// ---------------------------------------------------------------------------------------------
+// ack_begin (the play loop at an OFDM ACK's L-SIG slot, W_ABEG = its rate code): the FECU from the receivers (reset +
+// throw-away command, as txsrc_open; the receivers are blanked while the ACK plays, the decoder programs every FECU
+// register it uses per command), then the ACK's DATA stream from the stage block into wsta_head (L-SIG lane vector,
+// the first command). Returns 1 (nslots); wifi_tx reads the L-SIG at head[4]. Clobbers g0..g7, a0..a3.
+    .type ack_begin, @function
+ack_begin:
+#if WIFI_HT_AMPDU && WTF_M4PAR
+// (M4PAR) the Block Ack's parameter block (32 octets, the M4's) lies WSTA_X_BADD words behind its rate's ACK / CTS block
+    ld g4, W(W_KIND);
+    ld g1, W(W_STG);                // the variant's block (wtf_abort keeps g1, a0, a1, a4: it uses g0, g2..g7 only)
+    mv g6, 2 * WSTA_X_BADD;
+    mv g0, 0;
+#if WIFI_HT_BAR
+    btst g4, 1;                     // the Block Ack (kind 3 after an A-MPDU, 2 after a BAR, docs/BAR.md): its PSDU and block
+#else
+    cmp g4, 3;                      // the Block Ack (HT stage 2): its PSDU and its block
+#endif
+    mv a0, _wsta_ackx + STP;
+#if WIFI_HT_BAR
+    add.ne g1, g1, g6;
+    jsr.ne ba_fin;                  // (a BAR: its scoreboard move first) its addresses and FCS -> a0 = wsta_ba (keeps g0, g1, a4)
+    ld g3, _wsta_ba + 8;            // (ba_fin's s and c; harmless on the ACK path: wtf_abort / frame_begin's set-up
+    ld g2, WSTA_ODEC + 8;           //  overwrite g2, g3)
+#else
+    add.eq g1, g1, g6;
+    jsr.eq ba_fin;                  // its addresses and FCS -> a0 = wsta_ba (keeps g0, g1, a4)
+    nop;
+    nop;
+#endif
+#elif WIFI_HT_AMPDU
+    ld g4, W(W_KIND);
+    ld g1, W(W_STG);                // rate code (wtf_abort keeps g1, a0, a1, a4: it uses g0, g2..g7 only)
+    mv g5, WSTA_ACK_OCTETS;
+    mv g6, WSTA_BA_OCTETS;
+    mv g0, 0;
+    cmp g4, 3;                      // the Block Ack (HT stage 2): its PSDU
+    mv a0, _wsta_ackx + STP;
+    mv.eq g5, g6;
+    jsr.eq ba_fin;                  // its addresses and FCS -> a0 = wsta_ba (keeps g0, g1, a4)
+    mv a4, g5;
+    nop;
+#else
+    ld g1, W(W_STG);                // rate code (wtf_abort keeps g1, a0, a1: it uses g0, g2..g7 only)
+    mv g0, 0;
+    mv a0, _wsta_ackx + STP;
+#endif
+    jsr _wtf_abort_p;               // (g0 = 0: its entry condition)
+    st W(W_STG), g0;                // (once)
+    mv a1, _wsta_head;
+#if WTF_M4HEAD
+    mv g2, _wsta_ackx;
+    add g1, g1, g2;                 // (W_ABEG = the variant's block, halfword offset in wsta_ackx)
+    mv g3, 4;
+    jmp _wtf_frame_begin;           // (psdu a0, block a4) -> nslots (>= 1)
+    st _wtx_s + WX_S_IDX, g3;       // wifi_tx reads the L-SIG lane vector at block[4]
+    mv a4, g1;
+#elif WTF_M4PAR
+    mv g2, _wsta_ackx;
+    add g1, g1, g2;                 // (W_ABEG = the variant's parameter block, halfword offset in wsta_ackx)
+    mv g3, 4;
+    jmp _wtf_frame_begin;           // (psdu a0, head a1, parameters a2) -> nslots (>= 1)
+    st _wtx_s + WX_S_IDX, g3;       // wifi_tx reads the L-SIG lane vector at head[4]
+    mv a2, g1;
+#else
+    ld g2, _wsta_ackx + 2 * WSTA_X_STG;   // scrambler seed
+    mv g3, 4;
+    jmp _wtf_frame_begin;           // (psdu a0, head a1, len g0, rate g1, seed g2) -> nslots (>= 1)
+    st _wtx_s + WX_S_IDX, g3;       // wifi_tx reads the L-SIG lane vector at head[4]
+#if WIFI_HT_AMPDU
+    mv g0, a4;
+#else
+    mv g0, WSTA_ACK_OCTETS;
+#endif
+#endif
+#if WIFI_HT_AMPDU
+
+// ba_fin: the Block Ack's addresses (RA = the staged ACK's RA, the AP; TA = own MAC: the MAC's config words) into words
+// 1..3 of wsta_ba, the FCS (CRC-32 over its 28 octets, nibble steps on the decoder's nibble table) into word 7; a0 =
+// wsta_ba. Clobbers g2..g7, a1.
+ba_fin:
+#if WIFI_HT_BAR
+// (g4 = the kind) after a BlockAckReq (kind 2, docs/BAR.md) the scoreboard (words 4, 5) moves first, by the partial
+// state rules of 802.11-2020 10.25.6.4: c = the BAR's PSDU word 4 (BAR control | SSC << 16, in the decoder's buffer),
+// s = word 4 (BA control 0x5 | TID << 12 | WinStart << 20), b = the bitmap. The window goes to the BAR's SSN (word 4 =
+// c | 1: BA control 0x5, the BAR's TID and SSN) and keeps the bits at and above it: b >> d for d = SSN - WinStart (mod
+// 4096) in 0..31, else none -- a BAR ahead of the window by 32 or more, a BAR behind it (the context is dropped and made
+// anew at the SSN, as partial state allows), another TID or a BAR control other than compressed / one TID (bits 11..0 of
+// c | 1 != 0x005: no context). Kind 3 (an A-MPDU's BA): c = s, no change.
+    ld g5, _wsta_ba + 10;           // b (s = word 4 in g3, c = the BAR's word 4 in g2: the call's delay slots; a plain
+                                    //  PSDU's words are at the decoder buffer's start)
+    btst g4, 0;                     // kind 3
+    mv a0, _wsta_ba;                // (a0 is not ready for a load 3 ops on: ISS, docs/BAR.md 2)
+    mv.ne g2, g3;                   // (kind 3: as if the BAR of the scoreboard's own SSN)
+    or g2, 1;                       // word 4: the BA control (compressed, the BAR's TID) | SSN << 20
+    xor g4, g2, g3;
+    sub g6, g2, g3;                 // (no borrow below bit 20 when the TIDs match)
+    sl g4, g4, 16;                  // != 0: another TID, or not a compressed one-TID BAR
+    sr.s g6, g6, 20;                // d (signed)
+    or g6, g6, g4;                  // as unsigned: 0..31 the bits that stay; else none
+    sr g4, g5, g6;                  // b >> d
+    cmp g6, 32;
+    st [a0 + 8], g2;
+    sub.hs g4, g4, g4;              // (the flags of cmp g6, 32)
+    st [a0 + 10], g4;
+#endif
+#if WIFI_HT_BAR
+// (docs/BAR.md 2) RA, TA by halfwords: RA octets 0..3, 4..5, TA octets 0..1, 2..3, 4..5 (halfword addresses)
+    ld g2, CF(WMAC_C_RA0);
+    ldh g3, CF(WMAC_C_RA1);
+    ldh g4, CF(WMAC_C_OWN0);
+    ldh g5, CF(WMAC_C_OWN0) + 1;
+    ldh g6, CF(WMAC_C_OWN1);
+    st [a0 + 2], g2;
+    sth [a0 + 4], g3;
+    sth [a0 + 5], g4;
+    sth [a0 + 6], g5;
+    sth [a0 + 7], g6;
+#else
+    ld g2, CF(WMAC_C_RA0);
+    ld g3, CF(WMAC_C_RA1);
+    ld g4, CF(WMAC_C_OWN0);
+    ld g5, CF(WMAC_C_OWN1);
+    mv a0, _wsta_ba;
+    mv a1, _WIFI_DEC_CRC4;
+    sl g6, g4, 16;
+    sr g4, g4, 16;
+    sl g5, g5, 16;
+    or g3, g3, g6;                  // RA octets 4, 5 | TA octets 0, 1
+    or g4, g4, g5;                  // TA octets 2..5
+    st [a0 + 2], g2;
+    st [a0 + 4], g3;
+    st [a0 + 6], g4;
+#endif
+#if WIFI_HT_BAR
+// (docs/BAR.md 2) the CRC bit-serially, as h_arm's FCS correction: 224 steps of 3 ops (~0.5 us more than the nibble
+// table's 56 steps of 6, inside the L-SIG slot)
+    ld g4, [a0]+2;
+    set.loop 7, BS_O, BS_P;
+    mv g7, -1;
+    ld g5, _wsta_ackx + 2 * WSTA_X_CRCP;   // the polynomial, reflected
+BS_O:
+    xor g7, g7, g4;                 loop_begin;
+    set.loop 32, BS_B, BS_E;
+    ld g4, [a0]+2;
+BS_B:
+    btst g7, 0;                     loop_begin;
+    sr g7, g7, 1;
+BS_E:
+    xor.ne g7, g7, g5;              loop_end;
+BS_P:
+    nop;                            loop_end;
+#else
+    ld g4, [a0]+2;
+    set.loop 7, BF_O, BF_P;
+    mv g7, -1;
+    nop;
+BF_O:
+    xor g7, g7, g4;                 loop_begin;
+    set.loop 8, BF_B, BF_E;
+    ld g4, [a0]+2;
+BF_B:
+    and g2, g7, 15;                 loop_begin;
+    ld.x2 g2, [a1+g2];
+    sr g7, g7, 4;
+    nop;
+    nop;
+BF_E:
+    xor g7, g7, g2;                 loop_end;
+BF_P:
+    nop;                            loop_end;
+#endif
+    not g7, g7;
+    st [a0 - 2], g7;
+    rts;
+    mv a0, _wsta_ba;
+    nop;
+#endif
+    .size ack_begin, . - ack_begin
+#endif
+
+// ---------------------------------------------------------------------------------------------
+// The DSSS record (VCPU DMEM, one host DMA: 64 B = 16 words): words 0..3 the station's header (WSTA_DREC_BASE,
+// WSTA_DREC_MARK), words 4..12 the DSSS receiver's frame record wds_FR ITSELF (kernels/wifi_dsss: its definition in
+// wifi_dsss.c is left out with -DWDS_FR_EXT=1), words 13..15 zero. Before, wds_FR (IPPU) was copied into
+// wsta_drec[4..12] at every frame end. The mirror job reads wds_FR some microseconds later; the receiver writes it
+// again only at the next frame's PLCP header (>= 96 us after its preamble starts).
+#if WIFI_HT_AMPDU
+// the Block Ack PSDU (HT stage 2): the word in front of it takes the bit stage's SERVICE; words 0..7 the frame (0: h_arm,
+// 1..3 and 7: ack_begin, 4, 5: the decoder's scoreboard, 6 stays 0); behind it the 9 zero words of the bit stage's tail
+// and pad bits (-DWTF_SUPPLIER_PAD=1: the supplier's)
+    .section .bss
+    .align 4
+    .space 4
+    .global _wsta_ba
+    .type _wsta_ba, @object
+_wsta_ba:
+    .space 4 * (8 + 9)
+    .size _wsta_ba, 4 * (8 + 9)
+#endif
+    .data
+    .align 16
+    .global _wsta_drec
+_wsta_drec:
+    .word 0, 0, 0, 0
+    .global _wds_FR
+_wds_FR:
+    .word 0, 0, 0, 0, 0, 0, 0, 0, 0
+    .word 0, 0, 0

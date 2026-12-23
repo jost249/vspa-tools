@@ -1,0 +1,32 @@
+// Rule tests for T14-nco-phase-early (docs/RULES.md): an `nco`, or a `rd S1` under S1nco, 0 or 1
+// bundles after `mv nco_phase` still continues the old accumulator (🧪 ISS 2026-12-21,
+// oracle/probe_nco.py, cases phase_d* and s1ph_*). A `rd S1` under another S1 mode is not an
+// NCO draw.
+    .section .text
+    .global _t
+_t:
+    set.nco normal, 1, 0;
+    set.Smode S0real1, S1nco, S2zeros;
+    nop;
+    nop;
+    mv nco_phase, g2;
+    rd S0; rd S1; rd S2;    // expect T14-nco-phase-early
+    rd S1;
+    mv nco_phase, g2; rd S1;    // expect T14-nco-phase-early
+    nop;
+    nop;
+    mv nco_phase, g2;
+    nop;
+    rd S1;
+    mv nco_phase, g2;
+    nco;                    // expect T14-nco-phase-early
+    nop;
+    set.Smode S0real1, S1straight, S2zeros;
+    nop;
+    nop;
+    mv nco_phase, g2;
+    rd S1;
+    nop;
+    rts;
+    nop;
+    nop;

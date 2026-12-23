@@ -1,0 +1,13 @@
+// T19-vra-unknown under `--strict` (docs/RULES.md, "Strict mode"): generated code must clear or
+// set a port's ranges before it steps the port.
+// vspa-check-args: --strict
+    .section .text
+    .global _t
+_t:
+    wr.straight;                            // expect T19-vra-unknown:error
+    clr.VRA;
+    nop;
+    wr.straight;
+    rts;
+    nop;
+    nop;

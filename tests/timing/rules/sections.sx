@@ -1,0 +1,22 @@
+// Code is checked in every executable section, not only in `.text`: a section with the flag `x`
+// stays one when it is named again without flags, and a section without the flag is data.
+    .section .fast, "ax", %progbits
+    .global _t
+_t:
+    set.prec single, single, single, single, single;
+    set.VRAptr rS2, 0;
+    set.VRAincr rS2, 32;
+    set.xtrm signed, max, all, index, 32;
+    nop;
+    xtrm g3;
+    nop;
+    mv g4, g3;              // expect T17-xtrm-use
+    .section .rodata.t, "a"
+    .word 1
+    .section .fast
+    xtrm g3;
+    nop;
+    mv g5, g3;              // expect T17-xtrm-use
+    rts;
+    nop;
+    nop;

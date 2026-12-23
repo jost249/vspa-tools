@@ -1,0 +1,692 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// wifi_fe — own AU primitives in hand assembly (VSPA2, AU = 16).  No vendor kernel does
+// these jobs.  Bit-exact Python twins: python/fxp.py; ISS characterisation: tests/prims.
+// Written in assembly because fsvspacc reorders and hoists AU intrinsics (even volatile
+// ones): measured, a C version ran the second pass with the first pass's modes and
+// interleaved rd/ror of different taps.
+//
+// Schedules follow the vendor kernels (chp_chf_csp_vmult_asm.sx, dot_prod_asm.sx,
+// fir_filter.sx): ld.laddr -> ld.<mode> Rx: exactly 3 packets (measured: ld.<mode> takes the line
+// the load bus holds then, so a later ld.<mode> without a new ld.laddr repeats the last line);
+// rd Sx -> cmac/cmad: 2 packets;
+// cmad -> wr: 4; wr -> st: 3; ror -> rd of the rotated register: 1.  A line is 64
+// halfwords (32 SM16 complex words); address registers count halfwords; ld.laddr /
+// st.laddr post-increments count lines.  Calling convention: pointer arguments in a0..a3,
+// integer arguments in g0.., return via rts with two delay slots.
+
+#include "vspa.h"
+#include "wfe_layout.h"
+
+#define VR   (__AU_COUNT__*4)          // halfwords per VRA register / DMEM line
+#define HVR  (__AU_COUNT__*2)
+#define WFE_IL6_SPINS 128           // _wfe_il6 takes ~330 IPPU cycles, a poll 7-11 (src/wfe_ctl.sx IG_SPINS: 64 for the gathers)
+
+    .section .text
+
+// ---------------------------------------------------------------------------------------
+// void wfe_xcorr(uint32_t *mag, const uint32_t *s, const uint32_t *lref, unsigned ngroups)
+//   a0 = mag, a1 = s, a2 = lref, g0 = ngroups (>= 1)
+// xc[i] = sum_{n<64} conj(lref[n]) s[i+n], i < 16 ngroups; mag = |xc|^2.  With s = (y + y[+64])/2
+// (wfe_hsum) this is the 128-tap correlation with the 64-periodic [LTF, LTF] halved.
+// Lane l of group g accumulates candidate 16g + l over n sequentially (cmac): no lane
+// reduction.  S0: conj(L[n]) broadcast (S0word; rS0 walks R4..R5, +2 halfwords per rd).
+// S1: s[16g + n .. +16) = the low half of R0; R0:R1 is a rotate chain (R0R1r2 = one complex
+// sample per ror), loaded from DMEM (unaligned) for taps 0..47 and again for taps 48..63.
+// xc (16 F32 complex) goes to R2, then |xc|^2 = cmad(conj(xc), xc) (single) to R3, stored:
+// mag[32g + 2l] = |xc|^2, mag[32g + 2l + 1] = +-0.  s: >= 16 ngroups + 79 words readable (the
+// second load reads up to word 16 ngroups + 111).  (The extrema engine cannot give the group
+// maxima: it compares and returns 16-bit elements only, measured on single data.)
+// ---------------------------------------------------------------------------------------
+#if !WFE_AUINL
+    .global _wfe_xcorr
+    .type _wfe_xcorr, @function
+_wfe_xcorr:
+    ld.laddr [a2]+1;                                        clr.VRA;
+    ld.laddr [a2]+0;                                        set.rot R0R1r2;
+                                                            set.VRAincr rS1, 0;
+    ld.normal R4;                                           set.VRAincr rV, VR;
+    ld.normal R5;                                           set.loop g0, xc_b, xc_e;    // groups (hardware loop around the two tap loops)
+                                                            set.VRAptr rSt, 3;
+xc_b:
+    mv a4, a1;                                              set.VRAptr rS0, 4*VR; loop_begin;
+    ld.laddr [a4]+1;                                        set.VRAptr rS1, 0;
+    ld.laddr [a4]+1;                                        set.prec half_fixed, half_fixed, half_fixed, single, single;
+    add a1, 16*2;                                           set.Smode S0conj, S0word, S1hlinecplx, S2zeros;
+                        ld.h2l R0;                          set.VRAincr rS0, 2;
+    ld [a4]-32;         ld.l2h_h2l R0;                      clr.au;
+    set.loop 46, 1;
+    fnop;
+                        ld.l2h R1;
+    // block 0: taps 0..47 (rd, rd, then 46 x {rd, cmac}, then 2 x cmac: rd -> cmac = 2 packets)
+                        rd S0; rd S1; ror;
+                        rd S0; rd S1; ror;
+                        rd S0; rd S1; ror; cmac;            loop_begin; loop_end;
+                                           cmac;
+    ld.laddr [a4]+1;                       cmac;
+    ld.laddr [a4]+1;
+    fnop;
+                        ld.h2l R0;
+    ld [a4]+0;          ld.l2h_h2l R0;
+    set.loop 14, 1;
+    fnop;
+                        ld.l2h R1;
+    // block 1: taps 48..63
+                        rd S0; rd S1; ror;
+                        rd S0; rd S1; ror;
+                        rd S0; rd S1; ror; cmac;            loop_begin; loop_end;
+                                           cmac;
+                                           cmac;            set.VRAptr rV, 2*VR;
+    // the cmac -> wr wait holds the read set-up of the |xc|^2 step (read side only: no rd is pending, the
+    // in-flight cmacs keep their operands; S0conj as before)
+                                                            set.Smode S0conj, S0hlinecplx, S1hlinecplx, S2zeros;
+                                                            set.VRAincr rS0, 0;
+                                                            set.VRAptr rS0, 2*VR;
+                                                            set.VRAptr rS1, 2*VR;
+                                           wr.hlinecplx;
+                                                            set.prec single, single, single, single, single;
+    fnop;
+                        rd S0; rd S1; rd S2;                set.VRAptr rV, 3*VR;
+    fnop;
+                                           cmad;
+    fnop;
+    fnop;
+    fnop;
+                                           wr.hlinecplx;
+    fnop;
+    fnop;
+xc_e:
+    st.laddr [a0]+1;                                        loop_end;
+    rts;
+    fnop;
+    fnop;
+    .size _wfe_xcorr, . - _wfe_xcorr
+#endif
+
+// ---------------------------------------------------------------------------------------
+// void wfe_hsum(uint32_t *out, const uint32_t *y, unsigned nlines)
+//   a0 = out (aligned), a1 = y (SM16, a multiple of 16 words: aligned or half-line offset),
+//   g0 = nlines (>= 1)
+// out[k] = (y[k] + y[k+64]) / 2 per component, k < 32 nlines, half_fixed write-back (truncation
+// toward zero; no saturation: |y + y'| / 2 < 1).  cmac(y, 0.5) + cmac(y[+64], 0.5) from a cleared
+// accumulator is exact in single.  (A pipelined variant -- both halves interleaved, cmad + cmac,
+// pointer sets in the rd packets -- gave wrong sums on the ISS and was not pursued.)  0.5 = F16 complex (0.5, 0), filled into R7 (fill.w).  Reads y up to word 32 nlines + 95.
+// ---------------------------------------------------------------------------------------
+#if !WFE_AUINL
+    .global _wfe_hsum
+    .type _wfe_hsum, @function
+_wfe_hsum:
+    mv g1, 0x3800;
+                                                            clr.VRA;
+                                                            set.VRAptr rV, 7*VR;    setA.VRAptr rSt, 2;
+    fill.w [rV], g1;
+    mv a4, a1;                                              setA.VRAincr rS0, VR;   // y then y[+64]: rd advances rS0
+                                                            set.prec half_fixed, half, half_fixed, single, half_fixed;
+    add a4, 64*2;                                           set.Smode S0hlinecplx, S1hlinecplx, S2zeros;
+                                                            set.VRAincr rS1, 0;     setA.VRAincr rV, HVR;
+    set.loop g0, HS_B, HS_E;        // (hardware loop: the line count from g0)
+                                                            set.VRAptr rS1, 7*VR;
+    // R0 = y line, R1 = y[+64] line (unaligned: ld.<mode> exactly 3 packets after its load)
+HS_B:
+    ld.laddr [a1]+1;                                        loop_begin;
+    ld [a1]+0;
+    ld.laddr [a4]+1;
+                        ld.h2l R0;
+    ld [a4]+0;          ld.l2h R0;
+                        ld.h2l R1;
+                                                            set.VRAptr rS0, 0;
+                        ld.l2h R1;                          set.VRAptr rV, 2*VR;
+    // first half line (rS0: 0, then VR by the increment), cmad + cmac (no accumulator clear: cmad adds S2 = 0); the
+    // second half line's reads during the first's cmac -> wr wait (rS0: HVR, then VR + HVR)
+                        rd S0; rd S1; rd S2;
+                        rd S0; rd S1;
+                                           cmad;            set.VRAptr rS0, HVR;
+                                           cmac;
+                        rd S0; rd S1;
+                        rd S0; rd S1;
+                                           cmad;
+                                           cmac; wr.hlinecplx;
+    fnop;
+    fnop;
+    fnop;
+                                           wr.hlinecplx;
+    fnop;
+    fnop;
+HS_E:
+    st.laddr [a0]+1;                                        loop_end;
+    rts;
+                                                            set.VRAincr rS0, 0;     // (as before, for the next kernel)
+    fnop;
+    .size _wfe_hsum, . - _wfe_hsum
+#endif
+
+// ---------------------------------------------------------------------------------------
+// uint32_t wfe_ltf_h(uint32_t *hh, const uint32_t *y12, const uint32_t *lh)
+//   a0 = hh (2 lines out, SM16), a1 = y12 (Y1: 2 lines, Y2: the next 2 lines, SM16),
+//   a2 = lh (2 lines, F16 complex (L_k / 2, 0) per FFT word)
+// hh = (Y1 + Y2) L / 2 with half_fixed write-back (truncating toward zero): |hh| =
+// floor(|H| / 2), so bitlen(max |hh|) = max(bitlen(max |H|) - 1, 0) = e_h.  Y (L/2) is
+// exact in single and the sum of the two exact products is exact.
+// Per quarter q (16 words): cmac(Y1[q], lh[q]) then cmac(Y2[q], lh[q]) from a cleared
+// accumulator, written to R6 (q = 0, 1) / R7 (q = 2, 3).  Returns (g0) max |hh| over the 128
+// halfwords: the extrema engine, unsigned max ("farthest from zero") on the half_fixed values.
+// ---------------------------------------------------------------------------------------
+    .global _wfe_ltf_h
+    .type _wfe_ltf_h, @function
+_wfe_ltf_h:
+    ld.laddr [a1]+1;                                        clr.VRA;
+    ld.laddr [a1]+1;                                        set.VRAincr rS0, 2*VR;  // Y1[q], then Y2[q]: rd advances rS0
+    ld.laddr [a1]+1;                                        set.VRAincr rS1, 0;
+    ld.laddr [a1]+1;    ld.normal R0;                       set.VRAincr rV, HVR;
+    ld.laddr [a2]+1;    ld.normal R1;                       set.prec half_fixed, half, half_fixed, single, half_fixed;
+    ld.laddr [a2]+1;    ld.normal R2;                       set.Smode S0hlinecplx, S1hlinecplx, S2zeros;
+                        ld.normal R3;                       set.VRAptr rV, 6*VR;
+                        ld.normal R4;
+                        ld.normal R5;                       set.VRAptr rS0, 0;
+    set.loop 4, LH_B, LH_E;         // quarters (hardware loop): g2 = (q + 1) HVR after its add, g3 = 4 VR + q HVR;
+    mv g2, 0;                       // rS0 = q HVR (set in the previous quarter's cmac -> wr wait)
+    mv g3, 4*VR;
+LH_B:
+                                                            clr.au;  mv.VRAptr rS1, g3;     loop_begin;
+                        rd S0; rd S1;
+                        rd S0; rd S1;
+    add g2, HVR;                           cmac;
+    add g3, HVR;                           cmac;
+                                                            mv.VRAptr rS0, g2;
+    fnop;
+    fnop;
+LH_E:
+                                           wr.hlinecplx;    loop_end;
+                                                            set.VRAptr rSt, 6;      setA.VRAincr rS2, HVR;
+                                                            set.VRAptr rS2, 6*VR;
+    st.laddr [a0]+1;                                        set.VRAptr rSt, 7;
+    st.laddr [a0]+1;                                        set.xtrm unsigned, max, all, value, 2*VR;
+    jmp am_x;                       // the extrema read of wfe_absmax_f16 (three packets after set.xtrm)
+                                                            set.VRAincr rS0, 0;     // (the increment as before)
+    fnop;
+    .size _wfe_ltf_h, . - _wfe_ltf_h
+
+// ---------------------------------------------------------------------------------------
+// void wfe_ltf_w(uint32_t *w, const uint32_t *y12, const uint32_t *lh, const uint32_t *scl)
+//   a0 = w (4 lines out: 64 F32 complex), a1 = y12, a2 = lh, a3 = scl (vector-aligned line,
+//   words 0, 1 = F32 (2^(s+16), 0))
+// The AU sees SM16 as values Y / 2^15, so with H the integer (Y1 + Y2) L:
+// w = conj(Y1 + Y2)/2^15 (L/2) 2^(s+16) = conj(H) 2^s exactly: cmac(conj(Y1), lh) +
+// cmac(conj(Y2), lh) = conj(H)/2 (exact, single) -> R7, then cmad(scl broadcast, R7) (a
+// power of two: exact) -> R7 -> one line of w per quarter.
+// ---------------------------------------------------------------------------------------
+    .global _wfe_ltf_w
+    .type _wfe_ltf_w, @function
+_wfe_ltf_w:
+    ld.laddr [a1]+1;                                        clr.VRA;
+    ld.laddr [a1]+1;                                        set.VRAincr rS0, 0;
+    ld.laddr [a1]+1;                                        set.VRAincr rS1, 0;
+    ld.laddr [a1]+1;    ld.normal R0;
+    ld.laddr [a2]+1;    ld.normal R1;
+    ld.laddr [a2]+1;    ld.normal R2;
+                        ld.normal R3;
+                        ld.normal R4;
+                        ld.normal R5;
+    jmp _wfe_ltf_w2;
+    fnop;
+    fnop;
+    .size _wfe_ltf_w, . - _wfe_ltf_w
+
+// void wfe_ltf_w2(uint32_t *w /* a0 */, const uint32_t *scl /* a3 */): wfe_ltf_w with Y1, Y2 and lh already
+//   in R0..R5 and the rS0 / rS1 increments 0, as wfe_ltf_h leaves them (it writes only R6, R7; the extrema
+//   read uses rS2) or as the entry above sets them; the rest of the VRA is not read.  The front end's control code calls it right after wfe_ltf_h.  Keeps g5..g7.
+#if !WFE_AUINL
+    .global _wfe_ltf_w2
+    .type _wfe_ltf_w2, @function
+_wfe_ltf_w2:
+    ld.laddr [a3]+0;                                        set.VRAincr rV, 0;
+    set.loop 4, W2_B, W2_E;         // quarters (hardware loop): rS0 = q HVR (set at the end of the previous quarter),
+    mv g2, HVR;                     // g2 = (q + 1) HVR, g3 = 4 VR + q HVR; rS0 advances 2 VR per rd (Y1[q], then Y2[q])
+    mv g3, 4*VR;
+                        ld.normal R6;                       set.VRAptr rS0, 0;  setA.VRAincr rS0, 2*VR;
+W2_B:
+                                                            set.prec half_fixed, half, half_fixed, single, single; loop_begin;
+                                                            set.Smode S0conj, S0hlinecplx, S1hlinecplx, S2zeros;
+                                                            clr.au;  mv.VRAptr rS1, g3;
+                        rd S0; rd S1;
+                        rd S0; rd S1;
+                                           cmac;
+                                           cmac;            set.VRAptr rV, 7*VR;
+    // the cmac -> wr wait holds the read set-up of the scaling step (read side only)
+                                                            set.Smode S0word, S1hlinecplx, S2zeros;
+                                                            set.VRAptr rS0, 6*VR;
+                                                            set.VRAptr rS1, 7*VR;
+                                           wr.hlinecplx;
+                                                            set.prec single, single, single, single, single;
+    add g3, HVR;
+                        rd S0; rd S1; rd S2;
+                                                            set.VRAptr rSt, 7;
+                                           cmad;
+                                                            mv.VRAptr rS0, g2;   // the next quarter's Y1
+    add g2, HVR;
+    fnop;
+                                           wr.hlinecplx;
+    fnop;
+    fnop;
+W2_E:
+    st.laddr [a0]+1;                                        loop_end;
+    rts;
+                                                            set.VRAincr rS0, 0;     // (the increment as before)
+    fnop;
+    .size _wfe_ltf_w2, . - _wfe_ltf_w2
+#endif
+
+// ---------------------------------------------------------------------------------------
+// void wfe_csum(uint32_t *out, const uint32_t *x, unsigned nlines)
+//   a0 = out (2 words: F32 re, im), a1 = x (SM16, vector aligned), g0 = nlines (1..8)
+// out = sum x (values, scale 1): cmac(x, 1+0j) over every half line into 16 lane
+// accumulators, written to R1 (single), then the 16 lanes summed lane 0 first (S0word walk, cmac
+// with 1, as the vendor dot product reduces) by the DSSS receiver's lane walk _wds_walk
+// (kernels/wifi_dsss/src/wds_au.sx: the same steps as the walk this kernel had, from a cleared
+// accumulator: 0 + lane 0 is exact).  Every partial sum is an integer multiple of 2^-15 below 2^8
+// for nlines <= 8 at |x| < 1, so every step is exact: out = the exact sum.  Returns g4 = out[0],
+// g5 = out[1]; keeps g1..g3 (uses g0, g4..g7, a0..a1).
+// ---------------------------------------------------------------------------------------
+#if !WFE_AUINL
+    .global _wfe_csum
+    .type _wfe_csum, @function
+_wfe_csum:
+    ld.laddr [a1]+1;                                        clr.VRA;
+                                                            set.prec half_fixed, half, half_fixed, single, single; setA.VRAptr rS1, 0;
+                                                            set.Smode S0hlinecplx, S1cplx1, S2zeros;   setA.VRAincr rS1, 0;
+                        ld.normal R0;                       set.VRAincr rS0, HVR;
+                        rd S1;                              set.loop g0, 5;
+                                                            clr.au;  set.VRAptr rS0, 0;
+                        rd S0;                              loop_begin;
+    ld.laddr [a1]+1;    rd S0;
+                                           cmac;            set.VRAptr rS0, 0;      // (the next line's)
+                                           cmac;
+                        ld.normal R0;                       loop_end;
+    // the 16 lane accumulators -> R1 (single; cmac -> wr exactly 4 packets), then their sum by the lane walk
+    mv  g7, 14;
+    mv  g6, VR;
+                                                            set.VRAptr rV, VR;
+                                           wr.hlinecplx;
+    jsr _wds_walk;                  // (lanes g7 + 2 of the register at g6 -> g4, g5; re to [a1]+2)
+    mv  a1, a0;
+                                                            set.prec single, single, single, single, single;
+    st  [a1]+0, g5;     rts;
+    fnop;
+    fnop;
+    .size _wfe_csum, . - _wfe_csum
+#endif
+
+
+// ---------------------------------------------------------------------------------------
+// void wfe_brv(uint32_t *out_last, const uint32_t *in): out[63 - br6(j)] = in[j], j < 64, out_last = &out[63] (out 256-byte
+// aligned: the bit-reversed stores address a 64-word block at a multiple of its size; in line aligned; out != in):
+// the 64 FFT words from the FFT's bit-reversed order to the front end's R order (word q = bin 63 - q: words 32..63 are
+// k = 31..0, words 0..31 are k = -1..-32), in which the LTF unit, the sampling-clock ramp (one mixer call over k
+// descending, src/wfe_ctl.sx do_sym) and everything after them work (docs/W24_SFO.md). The bit reversal maps the
+// pointer's bits [6:1] only, so a post-decrementing pointer from &out[63] stores element j at br6(63 - j) = 63 - br6(j).
+// The rotate chain R0:R1 feeds element j to the j-th bit-reversed store (counter j). A st.w.br uses the pointer value
+// of the previous st.w.br, the first one the value latched by set.br: the pointer runs one element ahead (kernels/
+// wifi_tx doc section 8, wtx_scatter). Uses a0, a1, a4 and the VRA (R0, R1).
+// ---------------------------------------------------------------------------------------
+    .global _wfe_brv
+    .type _wfe_brv, @function
+_wfe_brv:
+    ld.laddr [a1]+1;                                        clr.VRA;
+    ld.laddr [a1]+1;                                        set.rot R0R1r2;
+    mv  a4, 2;
+                        ld.normal R0;                       set.VRAptr rSt, 0;
+                        ld.normal R1;
+    set.br a0,1;                    // (counter 63 latched)
+    add a0, -2;                     // (the pointer one element ahead, downwards)
+    set.loop 64, 1;
+    fnop;
+    st.w.br [a0]-a4;    ror;                                loop_begin; loop_end;
+    rts;
+    set.br a0,0;
+    fnop;
+    .size _wfe_brv, . - _wfe_brv
+
+// ---------------------------------------------------------------------------------------
+// uint32_t wfe_absmax_f16(const uint32_t *x)
+//   a0 = x (2 vector-aligned lines of F16 complex = 128 halfwords); returns (g0) the element
+//   farthest from zero (extrema engine, unsigned max, value mode, S2 precision half).
+// ---------------------------------------------------------------------------------------
+    .global _wfe_absmax_f16
+    .type _wfe_absmax_f16, @function
+_wfe_absmax_f16:
+    ld.laddr [a0]+1;                                        clr.VRA;
+    ld.laddr [a0]+0;                                        set.prec half, half, half, single, single;
+                                                            set.VRAincr rS2, HVR;
+                        ld.normal R0;                       set.VRAptr rS2, 0;
+                        ld.normal R1;                       set.xtrm unsigned, max, all, value, 2*VR;
+    fnop;
+am_x:                               // (also the tail of wfe_ltf_h)
+    // xtrm latency 2 + ceil(128/32) + log2(32) = 11 cycles: g0 is written before the caller's first op.
+    // The wait is a one-packet hardware loop (the same 13 cycles to the caller as 10 fnops + rts).
+    xtrm g0;
+    set.loop 8, 1;
+    fnop;
+    fnop;                                                   loop_begin; loop_end;
+    rts;
+    fnop;
+    fnop;
+#if WFE_HT
+// uint32_t wfe_absmax_l1(const uint32_t *x): the same over ONE line at a0 (the extrema engine over R0 only), the HT-mixed
+//   test on the gathered data carriers (src/wfe_ctl.sx htdet). Keeps g1..g7.
+    .global _wfe_absmax_l1
+_wfe_absmax_l1:
+    ld.laddr [a0]+0;                                        clr.VRA;
+                                                            set.prec half, half, half, single, single;
+                                                            set.VRAincr rS2, HVR;
+                        ld.normal R0;                       set.VRAptr rS2, 0;
+    jmp am_x;
+                                                            set.xtrm unsigned, max, all, value, VR;
+    fnop;
+#endif
+    .size _wfe_absmax_f16, . - _wfe_absmax_f16
+
+#if WFE_QAM
+// ---------------------------------------------------------------------------------------
+// void wfe_qam(const uint32_t *q, uint32_t *llr, uint32_t snr, unsigned nbpsc)
+//   The LLR bytes of one OFDM symbol (FECU / 802.11 order) from the gathered data carriers Q:
+//   a0 = Q (2 lines: the 48 carriers' O values (F16 complex) in carrier order, carriers 32..47 then zeros in the second:
+//   the QPSK gather's layout; BPSK: the 48 real parts + zeros in the first line), a1 = the LLR words, g0 = the packing
+//   - (not read), g1 = N_BPSC.
+//   BPSK / QPSK: qamLlrPack's rule with SNR 16 on both lines (S0real1 x S1straight -> half_fixed -> st.llr8): 32 words
+//   (BPSK: the 12 words of the first line and junk, QPSK: 24 words and 8 zero words).
+//   16-QAM (docs/OFDM_RATES_PLAN.md section 7): the thresholds T = kappa Tu (kappa: F16 bits in the low half of the state
+//   block word WS_KAP, the packing scale G (F16, a power of two) in its high half; Tu: the line _wfe_TU, one F16 per data carrier, R2 = Re(hh W) from the LTF unit) and the inner bits B = T - |Q|
+//   per component (Re, Im) of carrier c:
+//     rmad  S0hword (kappa) x S1r2c (Tu: (t_c, t_c) for Re and Im of carrier c) + S2zeros   (T stays in single)
+//     rmac  S0chs S0abs (Q) x S1real1                                                       -> B (F16)
+//   then the 48 LLR words in 802.11 order straight out of the AU (no reorder pass): one output line (64 bytes) is 16
+//   carriers (qr, br, qi, bi):
+//     rmad  S0hword (G) x S1r2c_im0 (Q half line: (qr, 0, qi, 0)) + S2zeros
+//     rmac  S0hword (G) x S1r2c_re0 (B half line: (0, br, 0, bi))  -> half_fixed -> st.llr8
+//   Bit-exact twins: fxp.qpsk_demod (BPSK / QPSK), fxp.qam16_llr.  VRA: R0 = Tu, R3 = (kappa, G), R4 = Q0, R5 = (kappa,
+//   G) then B0, R6 = Q1, R7 = B1, R3 / R2 the output lines.  Every constant-mode read (S0real1 / S0hword,
+//   S1real1) advances its pointer: the B pass reads S0 at kappa, Q0, kappa, Q1 (incr VR) and S1 at Tu lo, -, Tu hi, -
+//   (incr 16); the LLR pass reads S1 at Q_k half, B_k half (incr VR: B_k = Q_k + one register), the next Q half set
+//   explicitly.  Clobbers g3, a2, a3.
+//   64-QAM (WFE_QAM64, N_BPSC 6; docs/OFDM_RATES_PLAN.md section 8): the 16-QAM pass twice (wq_6, two calls of wq_k: no
+//   recursion for tools/ras_depth.py). Pass 1 = Q with kappa (WS_KAP: the 64-QAM kappa, src/wfe_ctl.sx qkap): P = (qr, br,
+//   qi, bi) per carrier at llr (3 half lines), B in R5, R7, stored over Q line 1 and O line 0; pass 2 = B with kappa / 2 (the
+//   F16 bits - 0x400, G unchanged):
+//   P' = (br, cr, bi, ci) per carrier (C = kappa / 2 Tu - |B|) at llr + 96 words. Then the IPPU (_wfe_il6, src/wfe_ctl.sx)
+//   picks the 802.11 order (qr, br, cr, qi, bi, ci per carrier) out of P and P' into the 72 words at llr: wfe_qam returns
+//   right after the start, the LLR consumer waits with wfe_qam_wait (below; the decoder lays down the previous chunk
+//   meanwhile, docs/OFDM_RATES_PLAN.md section 9). The IPPU finds P, P' and the output from the gather's argument block:
+//   o = llr + 192 words, Q = llr + 128 words (the WORK layout of src/wfe_ctl.sx; IPPUARGBASEADDR as set by the symbol's
+//   gather). Clobbers g1..g3, a0..a3 and Q line 1, O line 0 (64-QAM).
+//   Twin: fxp.qam64_llr.
+// ---------------------------------------------------------------------------------------
+    .global _wfe_qam_c
+    .type _wfe_qam_c, @function
+_wfe_qam_c:                         // the C-callable entry (include/wifi_fe_kernels.h): wfe_qam, then (64-QAM) the wait for
+#if WFE_QAM64                       // the IPPU's LLR order, so that the LLRs are complete at the return
+    jsr _wfe_qam;
+    nop;
+    nop;
+    jmp _wfe_qam_wait;
+    nop;
+    nop;
+#else
+    jmp _wfe_qam;
+    nop;
+    nop;
+#endif
+    .size _wfe_qam_c, . - _wfe_qam_c
+#if WFE_QAM64
+// void wfe_qam_wait(void): the bounded wait for the 64-QAM LLR order that wfe_qam started on the IPPU (_wfe_il6; at once when
+// the IPPU is idle: every other modulation). The LLR consumer calls it before it reads the LLRs: the receiver's decoder right
+// before it issues the symbol's FECU command (kernels/wifi_dec wifi_dec_push_symbol, WIFI_DEC_SRC_WAIT), after it laid down
+// the previous symbol's chunk while the IPPU ran. Time-outs counted in WS_IGTO. Clobbers g1..g3, a5.
+    .global _wfe_qam_wait
+    .type _wfe_qam_wait, @function
+_wfe_qam_wait:
+    jmp _wipw;                      // (kernels/wifi_dsss/src/wds_au.sx; its rts returns to the caller)
+    mv  g2, WFE_IL6_SPINS;
+    mv  a5, _wfe_s + WS_IGTO;
+    .size _wfe_qam_wait, . - _wfe_qam_wait
+#endif
+
+    .global _wfe_qam
+    .type _wfe_qam, @function
+_wfe_qam:                           // (src/wfe_ctl.sx do_sym: a5 = &WS_IGTO from the gather's wait)
+#if WFE_QAM64
+    cmp g1, 6;
+    ld  g3, _wfe_s + WS_KAP;        // (read by the mv.w 5 packets later)
+    jmp.eq wq_6;                    // 64-QAM: the 16-QAM pass twice (wq_6; the slots: harmless there)
+    mv  a2, _wfe_TU;
+#else
+    ld  g3, _wfe_s + WS_KAP;        // (read by the mv.w 4 packets later)
+    mv  a2, _wfe_TU;
+#endif
+wq_k:                               // (64-QAM: called twice from wq_6; pass 2 with g3 = kappa / 2 | G)
+    ld.laddr [a2]+0;                                        clr.VRA;
+    ld.laddr [a0]+1;                                        setB.VRAptr rV, 3*VR;
+    ld.laddr [a0]+0;    mv.w [rV], g3;                      // kappa, G (F16) at R3[0], R3[1]
+                        ld.normal R0;                       setB.VRAptr rV, 5*VR;
+                        ld.normal R4;   mv.w [rV], g3;      // their copy at R5[0], R5[1]
+                        ld.normal R6;   cmp g1, 2;
+                                                            set.prec half, half, half, single, half;
+                                                            set.VRAincr 64, 16, 0, 128, 0;
+                                                            set.VRAptr 192, 0, 0, 320, 3;
+    // B0, B1: T + (-|Q|), kappa / Q / kappa / Q on S0, Tu lo / - / Tu hi / - on S1 (the first two reads in the slots of
+    // the BPSK / QPSK branch, which reads its own operands)
+    jmp.ls wq_qp;
+                        rd S0; rd S1; rd S2;                set.Smode S0hword, S1r2c, S2zeros;
+                        rd S0; rd S1;                       set.Smode S0chs, S0abs, S1real1;
+                        rd S0; rd S1; rmad;                 set.Smode S0hword, S1r2c;
+                        rd S0; rd S1; rmac;                 set.Smode S0chs, S0abs, S1real1;
+                        rmad;
+                        rmac;
+                                                            set.prec half, half, half, single, half_fixed;
+    mv  a3, 32;         wr.straight;                        // B0 -> R5
+                                                            set.VRAincr 0, 64, 0, 0, 0;
+                        wr.straight;                        // B1 -> R7
+                                                            set.VRAptr 193, 256, 0, 192, 3;
+    // the LLR lines: carriers 0..15 (Q0 lo, B0 lo), 16..31 (Q0 hi, B0 hi), 32..47 (Q1 lo, B1 lo)
+                        rd S0; rd S1; rd S2;                set.Smode S0hword, S1r2c_im0, S2zeros;
+                        rd S1;                              set.Smode S1r2c_re0;
+                        rmad;                               setB.VRAptr rS1, 4*VR+HVR;
+                        rd S1; rmac;                        set.Smode S1r2c_im0;
+                        rd S1;                              set.Smode S1r2c_re0;
+                        rmad;                               setB.VRAptr rS1, 6*VR;
+                        rd S1; rmac;                        set.Smode S1r2c_im0;
+                        rd S1; wr.straight;                 set.Smode S1r2c_re0;
+#if WFE_HT
+    // + carriers 48..63 (Q1 hi, B1 hi): an HT symbol's 48..51 (a legacy one's are zeros: unread junk past N_CBPS)
+    st.llr8 [a1]+a3;    rmad;                               setB.VRAptr rS1, 6*VR+HVR;
+                        rd S1; rmac;                        set.Smode S1r2c_im0;
+                        rd S1; wr.straight;                 set.Smode S1r2c_re0;
+#endif
+    st.llr8 [a1]+a3;    rmad;
+                        rmac;
+                        wr.straight;
+    st.llr8 [a1]+a3;
+    rts;
+                        wr.straight;
+    st.llr8 [a1]+a3;
+#if WFE_QAM64
+wq_6:                               // (g3 = WS_KAP, a2 = Tu, a5 = &WS_IGTO)
+#if WFE_HT
+    ld  g1, _wfe_s + WS_HTS;        // an HT symbol: _wfe_il6h (carriers 48..51 first)
+    mv  g2, _wfe_il6h;
+    nop;
+    nop;
+    cmp g1, 2;
+    jsr wq_k;                       // pass 1: Q, kappa -> P at llr, B in R5, R7 (wq_k reads g1 only as "> 2")
+    mv  g1, _wfe_il6;               // the IPPU program of the 802.11 byte order (started after pass 2)
+    mv.eq g1, g2;
+    bset g1, g1, 31;                // IPPU_PEND_NONE
+#else
+    jsr wq_k;                       // pass 1: Q, kappa -> P at llr, B in R5, R7 (wq_k reads g1 only as "> 2")
+    mv  g1, _wfe_il6;               // the IPPU program of the 802.11 byte order (started after pass 2)
+    bset g1, g1, 31;                // IPPU_PEND_NONE
+#endif
+    sub g3, 1024;                   // kappa / 2 (F16 bits; G in the high half unchanged)
+                                                            set.VRAptr rSt, 5;
+    st.laddr [a0]+1;                                        set.VRAptr rSt, 7;      // B0 over Q line 1 (a0 = Q + 1 line)
+    st.laddr [a0]+1;                // B1 over O line 0
+    jsr wq_k;                       // pass 2: B, kappa / 2 -> P' at llr + 96 words
+    add a0, -128;
+#if WFE_HT
+    add a1, 64;                     // (a1 = llr + 128 half-words after pass 1: four lines)
+#else
+    add a1, 96;                     // (a1 = llr + 96 half-words after pass 1)
+#endif
+    rts;                            // no wait here: the consumer calls wfe_qam_wait (the IPPU runs meanwhile)
+    mvip 0x1C0, g1;                   // IPPUCONTROL: start (the IPPU's argument block: the gather's, set this symbol)
+    nop;
+#endif
+    // BPSK / QPSK: Q0, Q1 straight with the scale 1 (qamLlrPack, SNR 16)
+wq_qp:
+                                                            set.prec half, half, half, single, half_fixed;
+                                                            set.VRAincr 0, 128, 0, 0, 0;
+                                                            set.VRAptr 0, 256, 0, 64, 1;
+                        rd S0; rd S1; rd S2;                set.Smode S0real1, S1straight, S2zeros;
+                        rd S1;
+                        rmad;                               // line 0
+    mv  a3, 32;
+                        rmad;                               // line 1
+    fnop;
+                        wr.straight;
+    st.llr8 [a1]+a3;    rts;
+                        wr.straight;
+    st.llr8 [a1]+a3;
+    .size _wfe_qam, . - _wfe_qam
+#endif // WFE_QAM
+
+// (wfe_det, the detection sums of up to 8 positions in one AU kernel, 696 B, was replaced by two vendor
+// dot products per position -- wdet in src/wfe_ctl.sx, wfe_det() in include/wifi_fe_kernels.h: the same
+// arithmetic, about 80 cycles more per evaluated position.)
+
+// ---------------------------------------------------------------------------------------
+// void wfe_argmax48(const uint32_t *mag, uint32_t *bb, unsigned base)
+//   a0 = mag (|xc|^2 at the even words, 48 candidates), a1 = bb (word 0 = best value, word 1 =
+//   best index; updated), g0 = base (index of mag[0])
+// VCPU scalar loop: for i < 48, if (mag[2i] > best) { best = mag[2i]; idx = base + i; }  (positive
+// F32 compare as unsigned integers; strict > keeps the first maximum).  The VCPU issues one
+// scalar operation per packet, so a candidate takes five: index, compare, the next load (in the
+// compare -> predicate gap), two moves predicated on carry (cmp best, v: carry iff best < v).
+// Two candidates per loop body so that each value is loaded four packets before its compare.
+// ---------------------------------------------------------------------------------------
+#if !WFE_AUINL
+    .global _wfe_argmax48
+    .type _wfe_argmax48, @function
+_wfe_argmax48:
+    ld g4, [a0]+4;
+    ld g1, [a1]+2;
+    ld g2, [a1]-2;
+    mv g5, g0;
+    set.loop 24, 10;
+    sub g5, 1;                      // (the op between set.loop and loop_begin)
+    add g5, 1;                                              loop_begin;
+    cmp g1, g4;
+    ld g6, [a0]+4;
+    mv.cs g1, g4;
+    mv.cs g2, g5;
+    add g5, 1;
+    cmp g1, g6;
+    ld g4, [a0]+4;
+    mv.cs g1, g6;
+    mv.cs g2, g5;                                           loop_end;
+    rts;
+    st [a1]+2, g1;
+    st [a1]+0, g2;
+    .size _wfe_argmax48, . - _wfe_argmax48
+#endif
+
+// ---------------------------------------------------------------------------------------
+// void wfe_addsc(uint32_t *y, const uint32_t *x, const uint32_t *alpha, unsigned nlines)
+//   a0 = y, a1 = x, a2 = alpha (one complex SM16 word in a vector-aligned line), g0 = nlines
+// y = x + alpha, complex half_fixed (SM16, saturating): the DC removal of every chunk.
+// This is the vendor's chf_chf_chf_vAddSclr_asm (vector/source/vSclr_asm.sx, main_vSclr) with its
+// mode setting inlined: the same instructions in the same order, without the eight other entry
+// points of that object (352 B linked for one entry). x is read up to 3 lines past the end
+// (the vendor's prefetch), y gets exactly nlines lines.
+// ---------------------------------------------------------------------------------------
+    .global _wfe_addsc
+    .type _wfe_addsc, @function
+_wfe_addsc:
+    set.prec  half_fixed, half_fixed, half_fixed, single, half_fixed;
+    set.Smode S0i1r1i1r1, S1real1, S2straight;
+    ld.laddr [a2]+1;                    clr.VRA;
+    ld.laddr [a2]+0;                    set.VRAptr rV, 2*VR;
+    ld.laddr [a1]+1;                    set.VRAptr rSt, 2;
+                        ld.h2l R0;      set.loop  g0, 2;
+    ld.laddr [a1]+1;    ld.l2h R0;
+                        ld.normal R0;   rd S0;
+    ld.laddr [a1]+1;                            rd S1;  rd S2;
+                        ld.normal R0;
+    ld.laddr [a1]+1;                            rd S1;  rd S2;  rmad;
+                        ld.normal R0;
+    ld.laddr [a1]+1;                            rd S1;  rd S2;  rmad;
+                        ld.normal R0;
+    ld.laddr [a1]+1;                            rd S1;  rd S2;  rmad;   wr.straight;    loop_begin;
+    st.laddr [a0]+1;    ld.normal R0;                                                   loop_end;
+    rts;
+    fnop;
+    fnop;
+    .size _wfe_addsc, . - _wfe_addsc
+
+// ---------------------------------------------------------------------------------------
+// void wfe_gather(uint32_t *q, const uint32_t *o, const uint16_t *hw, unsigned nbpsc)
+//   a0 = q (vector aligned), a1 = o (equalised symbol, F16 complex words), a2 = hw (48 halfword
+//   offsets of the data carriers in o, k ascending), g0 = nbpsc (1 or 2)
+// BPSK: q16[j] = o16[hw[j]] (the real halves), j < 48, then 16 zero halfwords;
+// QPSK: q[j] = the word at o16 + hw[j] (Re, Im), j < 48, then 16 zero words. (Scalar VCPU code:
+// a table loop of three operations per carrier, two carriers in flight, ld latency 4: replaces the
+// unrolled C gather of 48 constant offsets, ~0.45 KB smaller.)
+// ---------------------------------------------------------------------------------------
+    .global _wfe_gather
+    .type _wfe_gather, @function
+_wfe_gather:
+    ldh g1, [a2]+1;
+    ldh g2, [a2]+1;
+    cmp g0, 1;
+    mv g7, 0;
+    jmp.ne wg_q;
+    fnop;
+    fnop;
+    ldh g5, [a1+g1];
+    ldh g6, [a1+g2];
+    set.loop 23, 6;
+    fnop;
+    ldh g1, [a2]+1;                                         loop_begin;
+    ldh g2, [a2]+1;
+    sth [a0]+1, g5;
+    sth [a0]+1, g6;
+    ldh g5, [a1+g1];
+    ldh g6, [a1+g2];                                        loop_end;
+    fnop;
+    fnop;
+    sth [a0]+1, g5;
+    sth [a0]+1, g6;
+wg_z:                               // 8 nbpsc zero words
+    sl g1, g0, 3;
+    set.loop g1, 1;
+    fnop;
+    st [a0]+2, g7;                                          loop_begin; loop_end;
+    rts;
+    fnop;
+    fnop;
+wg_q:
+    ld g5, [a1+g1];
+    ld g6, [a1+g2];
+    set.loop 23, 6;
+    fnop;
+    ldh g1, [a2]+1;                                         loop_begin;
+    ldh g2, [a2]+1;
+    st [a0]+2, g5;
+    st [a0]+2, g6;
+    ld g5, [a1+g1];
+    ld g6, [a1+g2];                                         loop_end;
+    fnop;
+    fnop;
+    st [a0]+2, g5;
+    jmp wg_z;
+    st [a0]+2, g6;
+    fnop;
+    .size _wfe_gather, . - _wfe_gather

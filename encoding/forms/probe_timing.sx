@@ -1,0 +1,5863 @@
+// probe_timing.sx -- ISS measurements for the timing checker (oracle round 2).
+// (i)  rts / jmp in a bundle that also holds fnop: taken or dropped?
+// (ii) set.Smode / set.prec at distance d = 0..4 bundles before the dependent rd:
+//      cycles and old-vs-new mode.
+// One source line = one VLIW bundle. Called from probe_timing.c.
+
+    .section .text, "ax", %progbits
+    .global _t_rts_fnop
+    .type _t_rts_fnop, %function
+_t_rts_fnop:
+    mv g0, +1
+    fnop; rts
+    nop
+    nop
+    mv g0, +2
+    rts
+    nop
+    nop
+
+    .global _t_rts_fnop2
+    .type _t_rts_fnop2, %function
+_t_rts_fnop2:
+    mv g0, +1
+    rts; fnop
+    nop
+    nop
+    mv g0, +2
+    rts
+    nop
+    nop
+
+    .global _t_rts_plain
+    .type _t_rts_plain, %function
+_t_rts_plain:
+    mv g0, +1
+    rts
+    nop
+    nop
+    mv g0, +2
+    rts
+    nop
+    nop
+
+    .global _t_jmp_fnop
+    .type _t_jmp_fnop, %function
+_t_jmp_fnop:
+    mv g0, +1
+    jmp L_jf
+    nop
+    nop
+    mv g0, +2
+    L_jf: rts
+    nop
+    nop
+
+    .global _t_jmp_plain
+    .type _t_jmp_plain, %function
+_t_jmp_plain:
+    mv g0, +1
+    jmp L_jp
+    nop
+    nop
+    mv g0, +2
+    L_jp: rts
+    nop
+    nop
+
+    .global _t_rts_ds_fnop
+    .type _t_rts_ds_fnop, %function
+_t_rts_ds_fnop:
+    mv g0, +1
+    rts
+    fnop
+    nop
+
+    .global _t_smode_0
+    .type _t_smode_0, %function
+_t_smode_0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    set.smode S0chs,S0straight,S1real1,S2zeros; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_prec_0
+    .type _t_prec_0, %function
+_t_prec_0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    set.prec half_fixed,single,single,single,single; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_none_0
+    .type _t_none_0, %function
+_t_none_0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_smode_1
+    .type _t_smode_1, %function
+_t_smode_1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    set.smode S0chs,S0straight,S1real1,S2zeros
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_prec_1
+    .type _t_prec_1, %function
+_t_prec_1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    set.prec half_fixed,single,single,single,single
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_none_1
+    .type _t_none_1, %function
+_t_none_1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_smode_2
+    .type _t_smode_2, %function
+_t_smode_2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    set.smode S0chs,S0straight,S1real1,S2zeros
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_prec_2
+    .type _t_prec_2, %function
+_t_prec_2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    set.prec half_fixed,single,single,single,single
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_none_2
+    .type _t_none_2, %function
+_t_none_2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_smode_3
+    .type _t_smode_3, %function
+_t_smode_3:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    set.smode S0chs,S0straight,S1real1,S2zeros
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_prec_3
+    .type _t_prec_3, %function
+_t_prec_3:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    set.prec half_fixed,single,single,single,single
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_none_3
+    .type _t_none_3, %function
+_t_none_3:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_smode_4
+    .type _t_smode_4, %function
+_t_smode_4:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    set.smode S0chs,S0straight,S1real1,S2zeros
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_prec_4
+    .type _t_prec_4, %function
+_t_prec_4:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    set.prec half_fixed,single,single,single,single
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_none_4
+    .type _t_none_4, %function
+_t_none_4:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_bsmode_0
+    .type _t_bsmode_0, %function
+_t_bsmode_0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.smode S0chs,S0straight,S1real1,S2zeros; rd s0; rd s1; rd s2
+    nop
+    rmad
+    wr.straight; set.vraptr rV, +448
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_bprec_0
+    .type _t_bprec_0, %function
+_t_bprec_0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.prec half_fixed,single,single,single,single; rd s0; rd s1; rd s2
+    nop
+    rmad
+    wr.straight; set.vraptr rV, +448
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_bnone_0
+    .type _t_bnone_0, %function
+_t_bnone_0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop; rd s0; rd s1; rd s2
+    nop
+    rmad
+    wr.straight; set.vraptr rV, +448
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_bsmode_1
+    .type _t_bsmode_1, %function
+_t_bsmode_1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.smode S0chs,S0straight,S1real1,S2zeros
+    rd s0; rd s1; rd s2
+    nop
+    wr.straight; set.vraptr rV, +448; rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_bprec_1
+    .type _t_bprec_1, %function
+_t_bprec_1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.prec half_fixed,single,single,single,single
+    rd s0; rd s1; rd s2
+    nop
+    wr.straight; set.vraptr rV, +448; rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_bnone_1
+    .type _t_bnone_1, %function
+_t_bnone_1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    wr.straight; set.vraptr rV, +448; rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_bsmode_2
+    .type _t_bsmode_2, %function
+_t_bsmode_2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.smode S0chs,S0straight,S1real1,S2zeros
+    nop
+    rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_bprec_2
+    .type _t_bprec_2, %function
+_t_bprec_2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.prec half_fixed,single,single,single,single
+    nop
+    rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_bnone_2
+    .type _t_bnone_2, %function
+_t_bnone_2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_bsmode_3
+    .type _t_bsmode_3, %function
+_t_bsmode_3:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.smode S0chs,S0straight,S1real1,S2zeros
+    nop
+    nop
+    wr.straight; set.vraptr rV, +448; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_bprec_3
+    .type _t_bprec_3, %function
+_t_bprec_3:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.prec half_fixed,single,single,single,single
+    nop
+    nop
+    wr.straight; set.vraptr rV, +448; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_bnone_3
+    .type _t_bnone_3, %function
+_t_bnone_3:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight; set.vraptr rV, +448; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_bsmode_4
+    .type _t_bsmode_4, %function
+_t_bsmode_4:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.smode S0chs,S0straight,S1real1,S2zeros
+    nop
+    nop
+    wr.straight; set.vraptr rV, +448
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_bprec_4
+    .type _t_bprec_4, %function
+_t_bprec_4:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.prec half_fixed,single,single,single,single
+    nop
+    nop
+    wr.straight; set.vraptr rV, +448
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_bnone_4
+    .type _t_bnone_4, %function
+_t_bnone_4:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight; set.vraptr rV, +448
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_smode_p0_d1
+    .type _t_s_smode_p0_d1, %function
+_t_s_smode_p0_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2; set.smode S0chs,S0straight,S1real1,S2zeros
+    rd s0; rd s1; rd s2
+    rmad
+    rmad
+    nop
+    nop
+    wr.straight; set.vraptr rV, +448
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_smode_p0_d2
+    .type _t_s_smode_p0_d2, %function
+_t_s_smode_p0_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2; set.smode S0chs,S0straight,S1real1,S2zeros
+    nop
+    rmad; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    wr.straight; set.vraptr rV, +448
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_smode_p0_d3
+    .type _t_s_smode_p0_d3, %function
+_t_s_smode_p0_d3:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2; set.smode S0chs,S0straight,S1real1,S2zeros
+    nop
+    rmad
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    wr.straight; set.vraptr rV, +448
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_smode_p1_d0
+    .type _t_s_smode_p1_d0, %function
+_t_s_smode_p1_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    set.smode S0chs,S0straight,S1real1,S2zeros; rd s0; rd s1; rd s2
+    rmad
+    rmad
+    nop
+    nop
+    wr.straight; set.vraptr rV, +448
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_smode_p1_d1
+    .type _t_s_smode_p1_d1, %function
+_t_s_smode_p1_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    set.smode S0chs,S0straight,S1real1,S2zeros
+    rmad; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    wr.straight; set.vraptr rV, +448
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_smode_p1_d2
+    .type _t_s_smode_p1_d2, %function
+_t_s_smode_p1_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    set.smode S0chs,S0straight,S1real1,S2zeros
+    rmad
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    wr.straight; set.vraptr rV, +448
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_smode_p1_d3
+    .type _t_s_smode_p1_d3, %function
+_t_s_smode_p1_d3:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    set.smode S0chs,S0straight,S1real1,S2zeros
+    rmad
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    wr.straight; set.vraptr rV, +448; rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_smode_p2_d0
+    .type _t_s_smode_p2_d0, %function
+_t_s_smode_p2_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad; set.smode S0chs,S0straight,S1real1,S2zeros; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    wr.straight; set.vraptr rV, +448
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_smode_p2_d1
+    .type _t_s_smode_p2_d1, %function
+_t_s_smode_p2_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad; set.smode S0chs,S0straight,S1real1,S2zeros
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    wr.straight; set.vraptr rV, +448
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_smode_p2_d2
+    .type _t_s_smode_p2_d2, %function
+_t_s_smode_p2_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad; set.smode S0chs,S0straight,S1real1,S2zeros
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    wr.straight; set.vraptr rV, +448; rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_smode_p2_d3
+    .type _t_s_smode_p2_d3, %function
+_t_s_smode_p2_d3:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad; set.smode S0chs,S0straight,S1real1,S2zeros
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_prec_p0_d1
+    .type _t_s_prec_p0_d1, %function
+_t_s_prec_p0_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2; set.prec half_fixed,single,single,single,single
+    rd s0; rd s1; rd s2
+    rmad
+    rmad
+    nop
+    nop
+    wr.straight; set.vraptr rV, +448
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_prec_p0_d2
+    .type _t_s_prec_p0_d2, %function
+_t_s_prec_p0_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2; set.prec half_fixed,single,single,single,single
+    nop
+    rmad; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    wr.straight; set.vraptr rV, +448
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_prec_p0_d3
+    .type _t_s_prec_p0_d3, %function
+_t_s_prec_p0_d3:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2; set.prec half_fixed,single,single,single,single
+    nop
+    rmad
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    wr.straight; set.vraptr rV, +448
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_prec_p1_d0
+    .type _t_s_prec_p1_d0, %function
+_t_s_prec_p1_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    set.prec half_fixed,single,single,single,single; rd s0; rd s1; rd s2
+    rmad
+    rmad
+    nop
+    nop
+    wr.straight; set.vraptr rV, +448
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_prec_p1_d1
+    .type _t_s_prec_p1_d1, %function
+_t_s_prec_p1_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    set.prec half_fixed,single,single,single,single
+    rmad; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    wr.straight; set.vraptr rV, +448
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_prec_p1_d2
+    .type _t_s_prec_p1_d2, %function
+_t_s_prec_p1_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    set.prec half_fixed,single,single,single,single
+    rmad
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    wr.straight; set.vraptr rV, +448
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_prec_p1_d3
+    .type _t_s_prec_p1_d3, %function
+_t_s_prec_p1_d3:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    set.prec half_fixed,single,single,single,single
+    rmad
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    wr.straight; set.vraptr rV, +448; rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_prec_p2_d0
+    .type _t_s_prec_p2_d0, %function
+_t_s_prec_p2_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad; set.prec half_fixed,single,single,single,single; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    wr.straight; set.vraptr rV, +448
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_prec_p2_d1
+    .type _t_s_prec_p2_d1, %function
+_t_s_prec_p2_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad; set.prec half_fixed,single,single,single,single
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    wr.straight; set.vraptr rV, +448
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_prec_p2_d2
+    .type _t_s_prec_p2_d2, %function
+_t_s_prec_p2_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad; set.prec half_fixed,single,single,single,single
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    wr.straight; set.vraptr rV, +448; rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_prec_p2_d3
+    .type _t_s_prec_p2_d3, %function
+_t_s_prec_p2_d3:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad; set.prec half_fixed,single,single,single,single
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_none_p0_d1
+    .type _t_s_none_p0_d1, %function
+_t_s_none_p0_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2; nop
+    rd s0; rd s1; rd s2
+    rmad
+    rmad
+    nop
+    nop
+    wr.straight; set.vraptr rV, +448
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_none_p0_d2
+    .type _t_s_none_p0_d2, %function
+_t_s_none_p0_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2; nop
+    nop
+    rmad; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    wr.straight; set.vraptr rV, +448
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_none_p0_d3
+    .type _t_s_none_p0_d3, %function
+_t_s_none_p0_d3:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2; nop
+    nop
+    rmad
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    wr.straight; set.vraptr rV, +448
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_none_p1_d0
+    .type _t_s_none_p1_d0, %function
+_t_s_none_p1_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop; rd s0; rd s1; rd s2
+    rmad
+    rmad
+    nop
+    nop
+    wr.straight; set.vraptr rV, +448
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_none_p1_d1
+    .type _t_s_none_p1_d1, %function
+_t_s_none_p1_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    wr.straight; set.vraptr rV, +448
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_none_p1_d2
+    .type _t_s_none_p1_d2, %function
+_t_s_none_p1_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    wr.straight; set.vraptr rV, +448
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_none_p1_d3
+    .type _t_s_none_p1_d3, %function
+_t_s_none_p1_d3:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    wr.straight; set.vraptr rV, +448; rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_none_p2_d0
+    .type _t_s_none_p2_d0, %function
+_t_s_none_p2_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad; nop; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    wr.straight; set.vraptr rV, +448
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_none_p2_d1
+    .type _t_s_none_p2_d1, %function
+_t_s_none_p2_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad; nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    wr.straight; set.vraptr rV, +448
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_none_p2_d2
+    .type _t_s_none_p2_d2, %function
+_t_s_none_p2_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad; nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    wr.straight; set.vraptr rV, +448; rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_s_none_p2_d3
+    .type _t_s_none_p2_d3, %function
+_t_s_none_p2_d3:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad; nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_w_vprec_q0
+    .type _t_w_vprec_q0, %function
+_t_w_vprec_q0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight; set.prec single,single,single,single,half_fixed
+    nop
+    st [a0]+0
+    nop
+    rts
+    nop
+    nop
+
+    .global _t_w_vprec_q1
+    .type _t_w_vprec_q1, %function
+_t_w_vprec_q1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    set.prec single,single,single,single,half_fixed
+    wr.straight
+    nop
+    st [a0]+0
+    nop
+    rts
+    nop
+    nop
+
+    .global _t_w_vprec_q2
+    .type _t_w_vprec_q2, %function
+_t_w_vprec_q2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    set.prec single,single,single,single,half_fixed
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    nop
+    rts
+    nop
+    nop
+
+    .global _t_w_vprec_q3
+    .type _t_w_vprec_q3, %function
+_t_w_vprec_q3:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.prec single,single,single,single,half_fixed
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    nop
+    rts
+    nop
+    nop
+
+    .global _t_w_vprec_q4
+    .type _t_w_vprec_q4, %function
+_t_w_vprec_q4:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad; set.prec single,single,single,single,half_fixed
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    nop
+    rts
+    nop
+    nop
+
+    .global _t_w_vprec_q5
+    .type _t_w_vprec_q5, %function
+_t_w_vprec_q5:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    set.prec single,single,single,single,half_fixed
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    nop
+    rts
+    nop
+    nop
+
+    .global _t_w_vprec_q6
+    .type _t_w_vprec_q6, %function
+_t_w_vprec_q6:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2; set.prec single,single,single,single,half_fixed
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    nop
+    rts
+    nop
+    nop
+
+    .global _t_w_vprec_q7
+    .type _t_w_vprec_q7, %function
+_t_w_vprec_q7:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    set.prec single,single,single,single,half_fixed
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    nop
+    rts
+    nop
+    nop
+
+    .global _t_w_vprec_q8
+    .type _t_w_vprec_q8, %function
+_t_w_vprec_q8:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    set.prec single,single,single,single,half_fixed
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    nop
+    rts
+    nop
+    nop
+
+    .global _t_w_none_q0
+    .type _t_w_none_q0, %function
+_t_w_none_q0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight; nop
+    nop
+    st [a0]+0
+    nop
+    rts
+    nop
+    nop
+
+    .global _t_w_none_q1
+    .type _t_w_none_q1, %function
+_t_w_none_q1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    nop
+    rts
+    nop
+    nop
+
+    .global _t_w_none_q2
+    .type _t_w_none_q2, %function
+_t_w_none_q2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    nop
+    rts
+    nop
+    nop
+
+    .global _t_w_none_q3
+    .type _t_w_none_q3, %function
+_t_w_none_q3:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    nop
+    rts
+    nop
+    nop
+
+    .global _t_w_none_q4
+    .type _t_w_none_q4, %function
+_t_w_none_q4:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad; nop
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    nop
+    rts
+    nop
+    nop
+
+    .global _t_w_none_q5
+    .type _t_w_none_q5, %function
+_t_w_none_q5:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    nop
+    rts
+    nop
+    nop
+
+    .global _t_w_none_q6
+    .type _t_w_none_q6, %function
+_t_w_none_q6:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2; nop
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    nop
+    rts
+    nop
+    nop
+
+    .global _t_w_none_q7
+    .type _t_w_none_q7, %function
+_t_w_none_q7:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    nop
+    rts
+    nop
+    nop
+
+    .global _t_w_none_q8
+    .type _t_w_none_q8, %function
+_t_w_none_q8:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    nop
+    rts
+    nop
+    nop
+
+    .global _t_f_none_e1_d0
+    .type _t_f_none_e1_d0, %function
+_t_f_none_e1_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop; rd s0; rd s1; rd s2
+    nop
+    rmad
+    wr.straight; set.vraptr rV, +448
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_none_e1_d1
+    .type _t_f_none_e1_d1, %function
+_t_f_none_e1_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    wr.straight; set.vraptr rV, +448; rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_none_e1_d2
+    .type _t_f_none_e1_d2, %function
+_t_f_none_e1_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_none_e2_d0
+    .type _t_f_none_e2_d0, %function
+_t_f_none_e2_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop; rd s0; rd s1; rd s2
+    nop
+    wr.straight; set.vraptr rV, +448; rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_none_e2_d1
+    .type _t_f_none_e2_d1, %function
+_t_f_none_e2_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_none_e2_d2
+    .type _t_f_none_e2_d2, %function
+_t_f_none_e2_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight; set.vraptr rV, +448; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_none_e3_d0
+    .type _t_f_none_e3_d0, %function
+_t_f_none_e3_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop; rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_none_e3_d1
+    .type _t_f_none_e3_d1, %function
+_t_f_none_e3_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight; set.vraptr rV, +448; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_none_e3_d2
+    .type _t_f_none_e3_d2, %function
+_t_f_none_e3_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight; set.vraptr rV, +448
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_smode_e1_d0
+    .type _t_f_smode_e1_d0, %function
+_t_f_smode_e1_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.smode S0chs,S0straight,S1real1,S2zeros; rd s0; rd s1; rd s2
+    nop
+    rmad
+    wr.straight; set.vraptr rV, +448
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_smode_e1_d1
+    .type _t_f_smode_e1_d1, %function
+_t_f_smode_e1_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.smode S0chs,S0straight,S1real1,S2zeros
+    rd s0; rd s1; rd s2
+    nop
+    wr.straight; set.vraptr rV, +448; rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_smode_e1_d2
+    .type _t_f_smode_e1_d2, %function
+_t_f_smode_e1_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.smode S0chs,S0straight,S1real1,S2zeros
+    nop
+    rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_smode_e2_d0
+    .type _t_f_smode_e2_d0, %function
+_t_f_smode_e2_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    set.smode S0chs,S0straight,S1real1,S2zeros; rd s0; rd s1; rd s2
+    nop
+    wr.straight; set.vraptr rV, +448; rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_smode_e2_d1
+    .type _t_f_smode_e2_d1, %function
+_t_f_smode_e2_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    set.smode S0chs,S0straight,S1real1,S2zeros
+    rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_smode_e2_d2
+    .type _t_f_smode_e2_d2, %function
+_t_f_smode_e2_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    set.smode S0chs,S0straight,S1real1,S2zeros
+    nop
+    wr.straight; set.vraptr rV, +448; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_smode_e3_d0
+    .type _t_f_smode_e3_d0, %function
+_t_f_smode_e3_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    set.smode S0chs,S0straight,S1real1,S2zeros; rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_smode_e3_d1
+    .type _t_f_smode_e3_d1, %function
+_t_f_smode_e3_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    set.smode S0chs,S0straight,S1real1,S2zeros
+    wr.straight; set.vraptr rV, +448; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_smode_e3_d2
+    .type _t_f_smode_e3_d2, %function
+_t_f_smode_e3_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    set.smode S0chs,S0straight,S1real1,S2zeros
+    wr.straight; set.vraptr rV, +448
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_precsame_e1_d0
+    .type _t_f_precsame_e1_d0, %function
+_t_f_precsame_e1_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.prec single,single,single,single,single; rd s0; rd s1; rd s2
+    nop
+    rmad
+    wr.straight; set.vraptr rV, +448
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_precsame_e1_d1
+    .type _t_f_precsame_e1_d1, %function
+_t_f_precsame_e1_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.prec single,single,single,single,single
+    rd s0; rd s1; rd s2
+    nop
+    wr.straight; set.vraptr rV, +448; rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_precsame_e1_d2
+    .type _t_f_precsame_e1_d2, %function
+_t_f_precsame_e1_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.prec single,single,single,single,single
+    nop
+    rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_precsame_e2_d0
+    .type _t_f_precsame_e2_d0, %function
+_t_f_precsame_e2_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    set.prec single,single,single,single,single; rd s0; rd s1; rd s2
+    nop
+    wr.straight; set.vraptr rV, +448; rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_precsame_e2_d1
+    .type _t_f_precsame_e2_d1, %function
+_t_f_precsame_e2_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    set.prec single,single,single,single,single
+    rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_precsame_e2_d2
+    .type _t_f_precsame_e2_d2, %function
+_t_f_precsame_e2_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    set.prec single,single,single,single,single
+    nop
+    wr.straight; set.vraptr rV, +448; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_precsame_e3_d0
+    .type _t_f_precsame_e3_d0, %function
+_t_f_precsame_e3_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    set.prec single,single,single,single,single; rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_precsame_e3_d1
+    .type _t_f_precsame_e3_d1, %function
+_t_f_precsame_e3_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    set.prec single,single,single,single,single
+    wr.straight; set.vraptr rV, +448; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_precsame_e3_d2
+    .type _t_f_precsame_e3_d2, %function
+_t_f_precsame_e3_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    set.prec single,single,single,single,single
+    wr.straight; set.vraptr rV, +448
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_precs2h_e1_d0
+    .type _t_f_precs2h_e1_d0, %function
+_t_f_precs2h_e1_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.prec half_fixed,single,single,single,single; rd s0; rd s1; rd s2
+    nop
+    rmad
+    wr.straight; set.vraptr rV, +448
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_precs2h_e1_d1
+    .type _t_f_precs2h_e1_d1, %function
+_t_f_precs2h_e1_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.prec half_fixed,single,single,single,single
+    rd s0; rd s1; rd s2
+    nop
+    wr.straight; set.vraptr rV, +448; rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_precs2h_e1_d2
+    .type _t_f_precs2h_e1_d2, %function
+_t_f_precs2h_e1_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.prec half_fixed,single,single,single,single
+    nop
+    rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_precs2h_e2_d0
+    .type _t_f_precs2h_e2_d0, %function
+_t_f_precs2h_e2_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    set.prec half_fixed,single,single,single,single; rd s0; rd s1; rd s2
+    nop
+    wr.straight; set.vraptr rV, +448; rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_precs2h_e2_d1
+    .type _t_f_precs2h_e2_d1, %function
+_t_f_precs2h_e2_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    set.prec half_fixed,single,single,single,single
+    rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_precs2h_e2_d2
+    .type _t_f_precs2h_e2_d2, %function
+_t_f_precs2h_e2_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    set.prec half_fixed,single,single,single,single
+    nop
+    wr.straight; set.vraptr rV, +448; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_precs2h_e3_d0
+    .type _t_f_precs2h_e3_d0, %function
+_t_f_precs2h_e3_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    set.prec half_fixed,single,single,single,single; rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_precs2h_e3_d1
+    .type _t_f_precs2h_e3_d1, %function
+_t_f_precs2h_e3_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    set.prec half_fixed,single,single,single,single
+    wr.straight; set.vraptr rV, +448; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_precs2h_e3_d2
+    .type _t_f_precs2h_e3_d2, %function
+_t_f_precs2h_e3_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    set.prec half_fixed,single,single,single,single
+    wr.straight; set.vraptr rV, +448
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_prech2s_e1_d0
+    .type _t_f_prech2s_e1_d0, %function
+_t_f_prech2s_e1_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec half_fixed,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.prec single,single,single,single,single; rd s0; rd s1; rd s2
+    nop
+    rmad
+    wr.straight; set.vraptr rV, +448
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_prech2s_e1_d1
+    .type _t_f_prech2s_e1_d1, %function
+_t_f_prech2s_e1_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec half_fixed,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.prec single,single,single,single,single
+    rd s0; rd s1; rd s2
+    nop
+    wr.straight; set.vraptr rV, +448; rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_prech2s_e1_d2
+    .type _t_f_prech2s_e1_d2, %function
+_t_f_prech2s_e1_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec half_fixed,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.prec single,single,single,single,single
+    nop
+    rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_prech2s_e2_d0
+    .type _t_f_prech2s_e2_d0, %function
+_t_f_prech2s_e2_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec half_fixed,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    set.prec single,single,single,single,single; rd s0; rd s1; rd s2
+    nop
+    wr.straight; set.vraptr rV, +448; rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_prech2s_e2_d1
+    .type _t_f_prech2s_e2_d1, %function
+_t_f_prech2s_e2_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec half_fixed,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    set.prec single,single,single,single,single
+    rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_prech2s_e2_d2
+    .type _t_f_prech2s_e2_d2, %function
+_t_f_prech2s_e2_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec half_fixed,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    set.prec single,single,single,single,single
+    nop
+    wr.straight; set.vraptr rV, +448; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_prech2s_e3_d0
+    .type _t_f_prech2s_e3_d0, %function
+_t_f_prech2s_e3_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec half_fixed,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    set.prec single,single,single,single,single; rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_prech2s_e3_d1
+    .type _t_f_prech2s_e3_d1, %function
+_t_f_prech2s_e3_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec half_fixed,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    set.prec single,single,single,single,single
+    wr.straight; set.vraptr rV, +448; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_prech2s_e3_d2
+    .type _t_f_prech2s_e3_d2, %function
+_t_f_prech2s_e3_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec half_fixed,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    set.prec single,single,single,single,single
+    wr.straight; set.vraptr rV, +448
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_vprec_e1_d0
+    .type _t_f_vprec_e1_d0, %function
+_t_f_vprec_e1_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.prec single,single,single,single,half_fixed; rd s0; rd s1; rd s2
+    nop
+    rmad
+    wr.straight; set.vraptr rV, +448
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_vprec_e1_d1
+    .type _t_f_vprec_e1_d1, %function
+_t_f_vprec_e1_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.prec single,single,single,single,half_fixed
+    rd s0; rd s1; rd s2
+    nop
+    wr.straight; set.vraptr rV, +448; rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_vprec_e1_d2
+    .type _t_f_vprec_e1_d2, %function
+_t_f_vprec_e1_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    set.prec single,single,single,single,half_fixed
+    nop
+    rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_vprec_e2_d0
+    .type _t_f_vprec_e2_d0, %function
+_t_f_vprec_e2_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    set.prec single,single,single,single,half_fixed; rd s0; rd s1; rd s2
+    nop
+    wr.straight; set.vraptr rV, +448; rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_vprec_e2_d1
+    .type _t_f_vprec_e2_d1, %function
+_t_f_vprec_e2_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    set.prec single,single,single,single,half_fixed
+    rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_vprec_e2_d2
+    .type _t_f_vprec_e2_d2, %function
+_t_f_vprec_e2_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    set.prec single,single,single,single,half_fixed
+    nop
+    wr.straight; set.vraptr rV, +448; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_vprec_e3_d0
+    .type _t_f_vprec_e3_d0, %function
+_t_f_vprec_e3_d0:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    set.prec single,single,single,single,half_fixed; rd s0; rd s1; rd s2
+    wr.straight; set.vraptr rV, +448
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_vprec_e3_d1
+    .type _t_f_vprec_e3_d1, %function
+_t_f_vprec_e3_d1:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    set.prec single,single,single,single,half_fixed
+    wr.straight; set.vraptr rV, +448; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_f_vprec_e3_d2
+    .type _t_f_vprec_e3_d2, %function
+_t_f_vprec_e3_d2:
+    clr.vra
+    set.vraptr rS1, +128
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    set.prec single,single,single,single,half_fixed
+    wr.straight; set.vraptr rV, +448
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    set.vraptr rSt, +7
+    nop
+    st [a2]+0
+    rts
+    nop
+    nop
+
+    .global _t_q_s1h2s_d0
+    .type _t_q_s1h2s_d0, %function
+_t_q_s1h2s_d0:
+    clr.vra
+    set.vraptr rS0, +0
+    set.vraptr rS1, +0
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,half_fixed,single,single,single
+    set.smode S0real1,S1straight,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    set.prec single,single,single,single,single; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_q_s1h2s_d1
+    .type _t_q_s1h2s_d1, %function
+_t_q_s1h2s_d1:
+    clr.vra
+    set.vraptr rS0, +0
+    set.vraptr rS1, +0
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,half_fixed,single,single,single
+    set.smode S0real1,S1straight,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    set.prec single,single,single,single,single
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_q_s1s2h_d0
+    .type _t_q_s1s2h_d0, %function
+_t_q_s1s2h_d0:
+    clr.vra
+    set.vraptr rS0, +0
+    set.vraptr rS1, +0
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0real1,S1straight,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    set.prec single,half_fixed,single,single,single; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_q_s1s2h_d1
+    .type _t_q_s1s2h_d1, %function
+_t_q_s1s2h_d1:
+    clr.vra
+    set.vraptr rS0, +0
+    set.vraptr rS1, +0
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0real1,S1straight,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    set.prec single,half_fixed,single,single,single
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_q_s0h2s_d0
+    .type _t_q_s0h2s_d0, %function
+_t_q_s0h2s_d0:
+    clr.vra
+    set.vraptr rS0, +0
+    set.vraptr rS1, +0
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec half_fixed,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    set.prec single,single,single,single,single; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_q_s0h2s_d1
+    .type _t_q_s0h2s_d1, %function
+_t_q_s0h2s_d1:
+    clr.vra
+    set.vraptr rS0, +0
+    set.vraptr rS1, +0
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec half_fixed,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    set.prec single,single,single,single,single
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_q_s0s2h_d0
+    .type _t_q_s0s2h_d0, %function
+_t_q_s0s2h_d0:
+    clr.vra
+    set.vraptr rS0, +0
+    set.vraptr rS1, +0
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    set.prec half_fixed,single,single,single,single; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_q_s0s2h_d1
+    .type _t_q_s0s2h_d1, %function
+_t_q_s0s2h_d1:
+    clr.vra
+    set.vraptr rS0, +0
+    set.vraptr rS1, +0
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec single,single,single,single,single
+    set.smode S0straight,S1real1,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    set.prec half_fixed,single,single,single,single
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_q_mask16_d0
+    .type _t_q_mask16_d0, %function
+_t_q_mask16_d0:
+    clr.vra
+    set.vraptr rS0, +0
+    set.vraptr rS1, +0
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec half_fixed,half_fixed,half_fixed,single,single
+    set.smode S0real1,S1straight,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    set.prec single,single,single,single,single; rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+
+    .global _t_q_mask16_d1
+    .type _t_q_mask16_d1, %function
+_t_q_mask16_d1:
+    clr.vra
+    set.vraptr rS0, +0
+    set.vraptr rS1, +0
+    set.vraptr rS2, +256
+    set.vraptr rV, +384
+    set.vraptr rSt, +6
+    set.prec half_fixed,half_fixed,half_fixed,single,single
+    set.smode S0real1,S1straight,S2zeros
+    ld [a1]+0
+    nop
+    nop
+    nop
+    ld R0
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    set.prec single,single,single,single,single
+    rd s0; rd s1; rd s2
+    nop
+    rmad
+    nop
+    nop
+    nop
+    wr.straight
+    nop
+    st [a0]+0
+    rts
+    nop
+    nop
+

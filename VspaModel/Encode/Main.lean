@@ -1,0 +1,75 @@
+/-
+`vspa-as [--hex] [-o FILE [--section NAME]] [-DNAME[=VAL]] FILE`
+
+Our VSPA2 assembler (toolchain layer T1). Input: assembler source after the C preprocessor
+(`.sl`/`.s`), or a self-contained `.sx` (run through `Sx.preprocess`, which does not follow
+`#include`). Output: the bytes of every section, as vspa2-as would put them into its object
+(relocated symbol fields are left 0, as vspa2-as leaves them for the linker).
+
+* default / `--hex`: one line per section, `<name> <size> <hex bytes>`;
+* `-o FILE`: the ELF relocatable object, as vspa2-as writes it (`Elf.object`);
+* `-o FILE --section NAME`: the raw bytes of one section.
+-/
+import VspaModel.Encode.Elf
+import VspaModel.Sx.Preprocess
+
+open Vspa Vspa.Encode
+
+structure Opts where
+  out : Option String := none
+  sect : Option String := none
+  defs : List (String × String) := []
+  file : Option String := none
+
+partial def parseArgs : List String → Opts → Except String Opts
+  | [], o => .ok o
+  | "--hex" :: r, o => parseArgs r o
+  | "-o" :: f :: r, o => parseArgs r { o with out := some f }
+  | "--section" :: s :: r, o => parseArgs r { o with sect := some s }
+  | a :: r, o =>
+    if a.startsWith "-D" then
+      let d := (a.drop 2).toString
+      match d.splitOn "=" with
+      | [n] => parseArgs r { o with defs := o.defs ++ [(n, "1")] }
+      | n :: v => parseArgs r { o with defs := o.defs ++ [(n, "=".intercalate v)] }
+      | [] => parseArgs r o
+    else if a.startsWith "-" then .error s!"unknown option {a}"
+    else parseArgs r { o with file := some a }
+
+def hexOf (b : ByteArray) : String :=
+  b.toList.foldl (fun s x =>
+    let h := (Nat.toDigits 16 x.toNat)
+    s ++ String.ofList (if h.length == 1 then '0' :: h else h)) ""
+
+def main (args : List String) : IO UInt32 := do
+  match parseArgs args {} with
+  | .error e => IO.eprintln e; return 2
+  | .ok o =>
+    let some file := o.file | IO.eprintln "usage: vspa-as [--hex] [-o FILE [--section NAME]] FILE"; return 2
+    let src ← IO.FS.readFile file
+    let text :=
+      if file.endsWith ".sx" then
+        let defs := o.defs.foldl (fun d (n, v) => d.insert n ⟨none, v.toList⟩) (Sx.predefined 16)
+        let r := Sx.preprocess file src defs
+        "\n".intercalate (r.lines.toList.map fun (l : Sx.PPLine) => String.ofList l.text)
+      else src
+    match assembleFull text with
+    | .error e => IO.eprintln s!"{file}: {e}"; return 1
+    | .ok (st, secs) =>
+      -- an unsupported directive is an error: dropping it silently changes the object
+      if !st.unsupported.isEmpty then
+        for (ln, s) in st.unsupported do IO.eprintln s!"{file}:{ln}: error: unsupported directive: {s}"
+        return 1
+      for (ln, s) in st.warnings do IO.eprintln s!"{file}:{ln}: warning: {s}"
+      match o.out, o.sect with
+      | some f, some sect =>
+        match secs.find? (·.1 == sect) with
+        | some (_, r) => IO.FS.writeBinFile f r.bytes; return 0
+        | none => IO.eprintln s!"no section {sect}"; return 1
+      | some f, none =>
+        match Elf.object st secs with
+        | .ok b => IO.FS.writeBinFile f b; return 0
+        | .error e => IO.eprintln s!"{file}: {e}"; return 1
+      | none, _ =>
+        for (n, r) in secs do IO.println s!"{n} {r.bytes.size} {hexOf r.bytes}"
+        return 0

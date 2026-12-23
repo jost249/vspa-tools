@@ -1,0 +1,10 @@
+// Rule tests for T12-lds-use without `--strict`: the same read is a warning (hand-written
+// kernels read the old value on purpose).
+    .section .text
+    .global _t
+_t:
+    ld g3, [a0]+2;
+    add g4, g3, 1;          // expect T12-lds-use:warning
+    rts;
+    nop;
+    nop;

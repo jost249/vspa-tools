@@ -1,0 +1,777 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// wtx.sx -- the slot engine of kernels/wifi_tx in hand assembly (VSPA2 scalar code): wifi_tx_init,
+// wifi_tx_start, wifi_tx_slot, wifi_tx_idle, wifi_tx_interp_reset, wifi_tx_interp (include/wifi_tx.h).
+// C reference: src/wifi_tx.c, built instead with -DWTX_C=1 or -DWTX_TAPS (the gate's tap build).
+// Twin: python/wifi_tx_model.py. Data (state, buffers, tables) is defined in the C files.
+//
+// Differences to the C reference (same samples for every valid frame):
+//  - the frame's words are read linearly (base[idx]); the `mask` argument of wifi_tx_start is ignored
+//    (the station plays the ACK store and the TX bit stage's head buffer, both linear);
+//  - wifi_tx_start does not check w0 (version, N_BPSC): it returns nslots as it is written there;
+//  - wifi_tx_slot must not be called when no slot is left (wtx_s.slot >= wtx_s.nslots); it returns nothing;
+//  - wifi_tx_interp_reset also clears the block buffer (every caller renders or idles next).
+//  - OFDM: the frame's lane vectors are CARRIER vectors (doc section 2.1b: carrier order, no pilot polarity; what
+//    kernels/wifi_tx_fecu delivers); the C reference reads the same format;
+//  - the carriers are placed on their bins and the IFFT output is bit-reversed with its cyclic prefix by two IPPU
+//    jobs per symbol (wtx_ipj; programs _wtx_ipc / _wtx_ip16 / _wtx_ip32 below, block wtx_ipb), the C reference
+//    does both on the VCPU / AU with the same tables.
+// Conventions: kernels/wifi_sta/src/wsta_asm.sx. The AU kernels (wtx_au.sx), the vendor IFFT and the vendor
+// interpolator use g0, g1 and a0..a6 only: g2..g7 survive them -- except wtx_map, which also uses g2, g5, g6.
+#include "wtx_layout.h"
+#if defined(WSTA_LDIMG) || defined(WSTA_LDDESC)   // (the station image's loader build: kernels/wifi_sta/include)
+#include "wsta_ldimg.h"
+#endif
+#ifndef WTX_DSSS_ONLY
+#define WTX_DSSS_ONLY 0
+#endif
+#ifndef WTX_DSSS_PULL
+#define WTX_DSSS_PULL 0     // 1: a DSSS frame's code words come from wtf_dsss_word (kernels/wifi_tx_fecu), pulled
+#endif                      //    by wifi_tx_slot itself every fourth slot (PRAM endgame #7); 0: read at base[idx]
+#ifndef WTX_HT
+#define WTX_HT 0            // 1 (the HT TX station image, make STA_HTTX=1, docs/HT_TX.md): HT-mixed own frames (w0 bit 20):
+#endif                      //    HT-SIG1 / 2 (QBPSK), HT-STF, HT-LTF, DATA on 52 carriers with the rotating HT pilots
+#if WTX_HT
+#ifndef WTX_HTSIG           // the HT-SIG1 carrier vector (half-word address): the M4's TX command, parameter block word 7
+#define WTX_HTSIG (_wmac_cfg + 2 * (26 + 16 + 7))   // (kernels/wifi_sta: _wmac_rq = _wmac_cfg + 26 words, WSTA_RQ_PAR 16);
+#endif                      //  HT-SIG2 follows it (words 9, 10)
+#endif
+#if !WTX_C && !defined(WTX_TAPS)
+
+#define X(o)    _wtx_s + (o)
+// IPPU (kernels/wifi_fe/src/wfe_ctl.sx, endgame #14): IP register numbers (vspa-sdk iohw.h), the busy bit, the poll bound
+// (a job takes ~120-130 cycles, a spin ~7-11)
+#define R_DMEMB    0x13     // VCPU_DMEM_BYTES
+#define R_IPCTL    0x1C0    // IPPUCONTROL
+#define R_IPARG    0x1C3    // IPPUARGBASEADDR
+// WTX_ARG_SHARED (the b/g station image, firmware/wifi_sta): ONE IPPUARGBASEADDR for every IPPU job of the image. The
+// slot engine's argument words live in kernels/wifi_fe's block (wfe_ipb half-words 240..251, a free line tail) and are
+// loaded at +32..+37 from the front end's base (WS_IGA = wfe_ipb + WFE_IG_ARG / 2). On silicon a TX job that changed the
+// base after a front-end gather read the FRONT END's argument words although IPPUARGBASEADDR held the TX base (and
+// was read back): docs/VSPA_DEBUG_WIFI.md. With one base there is nothing to change. Without it (the kernel's own
+// tests, the probes) the block is wtx_ipb's as before.
+#if WTX_ARG_SHARED                          // (the argument words from the shared base: 32 .. 37)
+#include "wfe_layout.h"                     // (WS_IGA: the front end's IPPUARGBASEADDR, set by wfe_reinit)
+#define WTX_ARGB   _wfe_ipb + 240           // their half-word address
+#if WSTA_LDIMG
+#define WTX_IPA    _wfe_ipb + WFE_IG_IGA    // the base the jobs start with: the front end's own word (the loader's)
+#else
+#define WTX_IPA    _wfe_s + WS_IGA          // the base the jobs start with: the front end's own word
+#endif
+#define WTX_ARGS   _wfe_ipb                 // (the station's DMEM image: the argument words' symbol and offset)
+#define WTX_ARGO   240
+#define WA0 32
+#define WA1 33
+#define WA2 34
+#define WA4 36
+#define WA5 37
+#else
+#define WTX_ARGB   _wtx_ipb + WI_ARG
+#define WTX_ARGS   _wtx_ipb
+#define WTX_ARGO   WI_ARG
+#define WTX_IPA    X(XS_IPA)
+#define WA0 0
+#define WA1 1
+#define WA2 2
+#define WA4 4
+#define WA5 5
+#endif
+#define WI_SPINS   64
+#define WI_ENT     6        // IPPU instructions per entry below (_wtx_ipc, _wtx_ip16, _wtx_ip32: in this order)
+
+    .section .text
+
+// ---------------------------------------------------------------------------------------------
+// void wifi_tx_init(void); void wifi_tx_interp_reset(void); void wifi_tx_idle(void): one body, three entries
+// _wifi_tx_init_p (the station image's entry, not in a WTX_DSSS_ONLY build): the same with its first two ops in the
+// caller's call slots: `jsr _wifi_tx_init_p; mvip g1, 0x13, -1; mv g2, _wtx_ipb;` (0x13 = R_DMEMB). The C entry
+// _wifi_tx_init jumps to it the same way (a jump: the linker drops every function nobody references by name; the
+// image does not link the C entry).
+#if WSTA_LDDESC
+// (the station's DMEM image, kernels/wifi_sta/include/wsta_ldimg.h: what wifi_tx_init writes, with the zero job of
+// wifi_tx_interp_reset it falls into: hist = 0 (one line), ib = 0 (three lines; the DSSS-only build's AU loops: 80 words))
+#if !WTX_DSSS_ONLY
+    LDI tx1, A, WTX_ARGS, WTX_ARGO, 0
+    LDR tx1, _wtx_t, 0
+    LDI tx2, A, WTX_ARGS, WTX_ARGO + 2, 0
+    LDR tx2, _wtx_ib, 0
+    LDI tx3, I, WTX_ARGS, WTX_ARGO + 4, 0
+    LDR tx3, _wtx_ipb, 0
+    LDI tx4, A, WTX_ARGS, WTX_ARGO + 8, 0
+    LDR tx4, _wtx_hist, 0
+    LDI tx5, A, WTX_ARGS, WTX_ARGO + 10, 0
+    LDR tx5, _WTX_STF2, 0
+#if !WTX_ARG_SHARED
+    LDI tx6, I, _wtx_s, XS_IPA, WI_ARG / 2
+    LDR tx6, _wtx_ipb, 0
+#endif
+    LDI tx9, Z, _wtx_hist, 0, 32
+    LDI tx10, Z, _wtx_ib, 0, 96
+#else
+    LDI tx9, Z, _wtx_hist, 0, 32
+    LDI tx10, Z, _wtx_ib, 0, 80
+#endif
+    LDI tx7, K, _wtx_s, XS_SLOT, 0
+    LDI tx8, K, _wtx_s, XS_NSLOTS, 0
+#endif
+#if !WSTA_LDIMG                     // (the station image with the loader's DMEM image: no wifi_tx_init)
+    .global _wifi_tx_init
+    .type _wifi_tx_init, @function
+_wifi_tx_init:
+#if !WTX_DSSS_ONLY
+    // the IPPU jobs' arguments (word addresses: legacy IPPU addressing): t and ib in the VCPU bank, the block B in
+    // the IPPU bank (VCPU_DMEM_BYTES / 2 = its first half-word: 0x2000 on the board, 0x3EF00 in the ISS);
+    // XS_IPA = B + WI_ARG / 2 = IPPUARGBASEADDR
+    jmp _wifi_tx_init_p;
+    mvip g1, R_DMEMB, -1;
+    mv  g2, _wtx_ipb;
+    .size _wifi_tx_init, . - _wifi_tx_init
+    .global _wifi_tx_init_p
+    .type _wifi_tx_init_p, @function
+_wifi_tx_init_p:
+    mv  g3, _wtx_t;
+    mv  g4, _wtx_ib;
+    sr  g1, g1, 1;
+    sub g2, g2, g1;
+    sr  g3, g3, 1;
+    sr  g4, g4, 1;
+    sr  g2, g2, 1;                  // B
+    st  WTX_ARGB, g3;
+    st  WTX_ARGB + 2, g4;
+    st  WTX_ARGB + 4, g2;
+    mv  g3, _wtx_hist;              // +4 hist, +5 the L-STF line: the reset / L-STF / history-fix jobs (_wtx_ipz, _wtx_ipf,
+    mv  g4, _WTX_STF2;              // _wtx_iph below)
+    sr  g3, g3, 1;
+    sr  g4, g4, 1;
+    st  WTX_ARGB + 8, g3;
+    st  WTX_ARGB + 10, g4;
+#if !WTX_ARG_SHARED                 // (shared: the jobs take the front end's WS_IGA, see wtx_ipj)
+    add g2, WI_ARG / 2;
+    st  X(XS_IPA), g2;
+#endif
+#endif
+    mv  g0, 0;
+    st  X(XS_SLOT), g0;
+    st  X(XS_NSLOTS), g0;
+#if !WTX_DSSS_ONLY
+    .size _wifi_tx_init_p, . - _wifi_tx_init_p      // (falls through into wifi_tx_interp_reset, wifi_tx_idle)
+#else
+    .size _wifi_tx_init, . - _wifi_tx_init
+#endif
+#endif
+#if !WTX_INL                        // (W34: the station calls wtx_ipj itself, docs/W34_PRAM_AMP.md)
+    .global _wifi_tx_interp_reset
+    .type _wifi_tx_interp_reset, @function
+_wifi_tx_interp_reset:
+#if !WTX_DSSS_ONLY
+    jmp wtx_ipj;                    // IPPU: hist = 0, ib = 0 (_wtx_ipz falls into _wtx_ipz2)
+    mv  g5, _wtx_ipz;
+    nop;
+#else
+    mv  a0, _wtx_hist;
+    set.loop 32, 1;
+    mv  g0, 0;
+    st  [a0]+2, g0;                                         loop_begin; loop_end;
+#endif
+    .size _wifi_tx_interp_reset, . - _wifi_tx_interp_reset  // (the DSSS-only build falls through into wifi_tx_idle)
+#endif
+    .global _wifi_tx_idle
+    .type _wifi_tx_idle, @function
+_wifi_tx_idle:
+#if !WTX_DSSS_ONLY
+    jmp wtx_ipj;                    // IPPU: ib = 0
+    mv  g5, _wtx_ipz2;
+    nop;
+#else
+    mv  a0, _wtx_ib;
+    set.loop 80, 1;
+    mv  g0, 0;
+    st  [a0]+2, g0;                                         loop_begin; loop_end;
+    rts;
+    nop;
+    nop;
+#endif
+    .size _wifi_tx_idle, . - _wifi_tx_idle
+
+// ---------------------------------------------------------------------------------------------
+// int wifi_tx_start(const uint32_t *base /* a0 */, uint32_t idx /* g0 */, uint32_t mask /* g1, ignored */)
+// -> nslots. w0 = base[idx]; an OFDM frame's three gain words follow it.
+    .global _wifi_tx_start
+    .type _wifi_tx_start, @function
+_wifi_tx_start:
+    mv  g1, a0;
+    sl  g2, g0, 1;
+    add g2, g2, g1;
+    mv  a1, g2;                     // &base[idx]
+    st  X(XS_BASE), g1;
+    ld  g3, [a1]+2;                 // w0
+    ld  g4, [a1]+2;                 // w1..w3 (OFDM: data scale, BPSK scale, pilot word; else not used)
+    ld  g5, [a1]+2;
+    ld  g6, [a1]+2;
+    add g0, 1;
+    mv  g7, 3;
+#if WTX_HT
+    sl  g1, g3, 11;
+    sr  g1, g1, 27;                 // N_BPSC (+ 16: an HT-mixed frame, w0 bit 20), 0 = DSSS
+#else
+    sl  g1, g3, 12;
+    sr  g1, g1, 28;                 // N_BPSC, 0 = DSSS
+#endif
+    cmp g1, 0;
+    st  X(XS_NB), g1;
+    add.ne g0, g0, g7;              // OFDM: the gain words are consumed
+    mv  g7, 0;
+#if !WTX_DSSS_ONLY
+    mv  g2, WTX_PIL_INIT;
+#endif
+    st  X(XS_G), g4;
+    st  X(XS_G1), g5;
+    st  X(XS_IDX), g0;
+#if !WTX_DSSS_ONLY
+    st  X(XS_DW), g2;               // OFDM: the pilot polarity scrambler (DSSS: loaded at slot 0 before any use)
+#endif
+    sl  g0, g3, 16;
+    sr  g0, g0, 16;                 // nslots
+    st  X(XS_NSLOTS), g0;    rts;
+    st  X(XS_SLOT), g7;
+    st  X(XS_PA), g6;
+    .size _wifi_tx_start, . - _wifi_tx_start
+
+// ---------------------------------------------------------------------------------------------
+// void wifi_tx_slot(void): the next slot's 80 samples at 20 MSps into wtx_ib
+    .global _wifi_tx_slot
+    .type _wifi_tx_slot, @function
+_wifi_tx_slot:
+    ld  g0, X(XS_SLOT);
+    ld  g2, X(XS_NB);
+    ld  g3, X(XS_IDX);
+    ld  g7, X(XS_BASE);
+    mv  a0, _wtx_ib;
+    mv  g4, g0;
+    add g4, 1;
+    cmp g2, 0;
+    st  X(XS_SLOT), g4;
+#if !WTX_DSSS_ONLY
+    jmp.eq ws_dsss;
+#endif
+    sl  g4, g3, 1;
+    add g7, g7, g4;                 // &base[idx]
+#if !WTX_DSSS_ONLY
+    cmp g0, 2;
+    cmp g0, 3;
+    jmp.lo wtx_ipj;                 // slots 0, 1: the L-STF (IPPU: ib = the L-STF line x 3)
+    mv  g5, _wtx_ipf;
+    ld  g1, X(XS_G1);
+    jmp.eq wtx_ipj;                 // slot 3, the second L-LTF slot: bit reversal + CP 16 of the same IFFT output
+    mv  g5, _wtx_ip16;
+    ld  g6, X(XS_G);
+#if WTX_HT
+    cmp g2, 8;                      // an HT frame (N_BPSC + 16): slots 2, 4 come back to ws_sym2, the HT ones go on there
+    cmp g0, 4;
+    jmp.hi ht_slot;
+    mv  g5, 1;
+    mv.hi g5, g2;
+    mv.hi g1, g6;
+ws_sym2:
+#else
+// an OFDM symbol (slot 2 the L-LTF, 4 the L-SIG, >= 5 DATA): carrier vector -> mapper (carrier order, into t) ->
+// pilot words and a zero into t[48..51] -> IPPU: t -> ib, the IFFT input in bin order -> IFFT (ib -> t) -> IPPU:
+// bit reversal + cyclic prefix (t -> ib). g0 = slot, g1 = BPSK scale, g2 = the frame's N_BPSC, g3 = idx, g6 = data
+// scale, g7 = &base[idx]
+    cmp g0, 4;
+    mv  g5, 1;                      // N_BPSC of this symbol: 1 for the L-LTF and the L-SIG
+    mv.hi g5, g2;                   // DATA: the frame's
+    mv.hi g1, g6;                   // ... with the data scale
+#endif
+    cmp g0, 2;
+    mv  g4, _WTX_LTF_CARR;
+    mv.eq g7, g4;                   // the L-LTF's carrier vector is a table
+    sl  g6, g5, 1;                  // 2 N_BPSC words
+    mv  g4, 0;
+    mv.ne g4, g6;
+    mv  a1, g7;
+    add g3, g3, g4;                 // the words this symbol takes from the frame (the L-LTF: none)
+    st  X(XS_IDX), g3;
+// the mapper's source: a DATA symbol's carrier vector is mapped where it is (it must lie in VCPU DMEM inside one
+// DMEM line: the TX bit stage's FECU output buffer, wtf_symbol_p, as the station feeds it); the L-LTF / L-SIG (2
+// words, BPSK; the table and the frame's head may be in IPPU DMEM) are copied into wtx_bins first (also done, and
+// unused, for a DATA symbol)
+    ld  g2, [a1+0];
+    ld  g6, [a1+2];
+    cmp g0, 4;
+    mv  g3, _wtx_bins;
+    mv.hi g3, g7;                   // DATA: in place
+    ld  g4, X(XS_DW);               // the pilot polarity scrambler
+    mvS a0, g3;
+    mv  g7, g0;                     // the slot
+    st  _wtx_bins, g2;
+    st  _wtx_bins + 2, g6;
+    mv  g3, 0x48;
+    and g3, g3, g4;                 // x4, x7
+    lfsr g4, g3;                    // one step per symbol slot (2, 4, 5, ...): bit 0 = 1 <=> p = -1 (stored below)
+#if WTX_HT
+    mv  a3, 0;                      // (the mapper's BPSK imaginary scale: 0; the HT-SIG's QBPSK enters below with g1)
+ws_map:
+#endif
+    mv  a1, _wtx_t;
+    jsr _wtx_map;                   // (bits a0, out a1, N_BPSC g0, scale g1; WTX_HT: BPSK imaginary scale a3): g3, g4, g7 survive
+    mv  g0, g5;
+    ld  g3, X(XS_PA);
+// the pilot words: bins 7, 21, 43, 57 = + - + + times the polarity, the L-LTF + + + -; into t[48] (bins 7, 43),
+// t[49] (21), t[50] (57); t[51] = 0 (DC, the 11 guards)
+    mv  g6, 0x8000;
+    or  g6, g6, g3;                 // -pa (SM16)
+    btst g4, 0;
+    mv  g0, g3;                     // bins 7, 43
+    mv  g1, g6;                     // bin 21
+    mv.ne g0, g6;
+    mv.ne g1, g3;
+    cmp g7, 2;
+    mv  g2, g0;                     // bin 57
+    mv.eq g0, g3;
+    mv.eq g1, g3;
+    mv.eq g2, g6;
+    mv  g5, 0;
+    st  X(XS_DW), g4;
+    st  _wtx_t + 96, g0;
+    st  _wtx_t + 98, g1;
+    st  _wtx_t + 100, g2;
+    st  _wtx_t + 102, g5;
+    jsr wtx_ipj;                    // t -> ib: the IFFT input in bin order
+    mv  g5, _wtx_ipc;
+    mv  a0, _wtx_ib;
+#if WTX_HT
+ws_post:                            // (the HT symbols join here after their TCH job: g5 = _wtx_ipc, g7 = slot)
+#endif
+    cmp g7, 2;
+    mv  g4, WI_ENT;
+    mv.eq g4, 2 * WI_ENT;           // the first L-LTF slot (2) takes GI2 + 48 samples
+    add g5, g5, g4;                 // _wtx_ip16 / _wtx_ip32: the entries are WI_ENT units apart (ISS-gated: a wrong
+                                    // entry picks a wrong index line); wtx_ipj's bit 31 stays set
+    mv  a1, _wtx_t;
+    jsr _wifft64;                   // the vendor's IFFT core (kernels/wifi_dsss/src/wds_au.sx; in a0, out a1,
+                                    // circular buffer a2, its size g0): g2..g7 survive
+    mv  g0, 128;
+    mv  a2, _wtx_ib;                // (its first use is the third op of the callee)
+                                    // (falls through: t -> ib, bit reversal + cyclic prefix)
+// wtx_ipj: one IPPU job of the slot engine (g5 = its entry: _wtx_ipc, _wtx_ip16 or _wtx_ip32; the arguments are in
+// wtx_ipb, written by wifi_tx_init) and a bounded wait for its end (IPPUSTATUS bit 31 low): the shared _wipw of
+// kernels/wifi_dsss/src/wds_au.sx (kernels/wifi_fe's gathers use it too); a job not done after WI_SPINS polls is
+// aborted (IPPURC bit 29; that symbol's samples are wrong, the frame goes on) and counted in the argument block's
+// spare word (wtx_ipb[WI_ARG + 6], loader-initialised 0: time-outs since the image was loaded). Uses g1, g2, g3, g5, a5.
+#if WTX_INL
+    .global _wtx_ipj
+_wtx_ipj:                           // (W34: the station's interp reset calls it with g5 = _wtx_ipz)
+#endif
+wtx_ipj:
+    ld  g1, WTX_IPA;                // IPPUARGBASEADDR (wifi_tx_init; WTX_ARG_SHARED: the front end's)
+    mv  g2, WI_SPINS;
+    bset g5, g5, 31;                // IPPU_PEND_NONE: start at once; bit 24 = 0: legacy addressing
+    mv  a5, WTX_ARGB + 6;           // (the time-out counter)
+    jmp _wipw;                      // (the slots start the job)
+    mvip R_IPARG, g1;
+    mvip R_IPCTL, g5;                 // start
+#endif // !WTX_DSSS_ONLY (-DWTX_DSSS_ONLY=1, the 802.11b station variant: every frame is DSSS, no OFDM slot code)
+// a DSSS slot: four symbols. Their 2-bit phase codes c0..c3 (one byte of the code word, a new word every four
+// slots) -> 5 lane words, 2 bits per lane, 20 lanes per symbol: symbol s = bits 40 s .. 40 s + 39 -> QPSK x
+// Barker template. g0 = slot, g3 = idx, g7 = &base[idx], a0 = ib
+ws_dsss:
+#if WTX_DSSS_PULL
+// every fourth slot the next word of 16 codes from the TX bit stage: wtf_dsss_word(&wtx_s.dw) (it uses g0..g7, a0,
+// a1; the shift survives in a2: it is 0 exactly when the word is pulled)
+    sl  g1, g0, 30;
+    sr  g1, g1, 27;                 // 8 (slot & 3)
+    cmp g1, 0;
+    mv  a2, g1;
+    jsr.eq _wtf_dsss_word;          // (out a0) -> 1
+    mv  a0, X(XS_DW);
+    mv  a3, _WTX_REP2;
+    ld  g2, X(XS_DW);
+    mv  g1, a2;
+    mv  a1, _wtx_bins;
+    mv  a2, _WTX_DSSS_AMP;
+    sr  g2, g2, g1;                 // this slot's four codes
+#else
+    ld  g2, X(XS_DW);
+    mv  a1, g7;
+    ld  g4, [a1 + 0];
+    sl  g1, g0, 30;
+    sr  g1, g1, 30;                 // slot & 3
+    cmp g1, 0;
+    mv  g5, 1;
+    mv.eq g2, g4;                   // the next word of 16 codes
+    add.eq g3, g3, g5;
+    st  X(XS_DW), g2;
+    st  X(XS_IDX), g3;
+    sl  g1, g1, 3;
+    sr  g2, g2, g1;                 // this slot's four codes
+    mv  a3, _WTX_REP2;
+#endif
+    sl  g4, g2, 30;
+    sr  g4, g4, 30;
+    sl  g5, g2, 28;
+    sr  g5, g5, 30;
+    sl  g6, g2, 26;
+    sr  g6, g6, 30;
+    sl  g7, g2, 24;
+    sr  g7, g7, 30;
+    ld.x2 g4, [a3 + g4];            // p0..p3: the code replicated over a word
+    ld.x2 g5, [a3 + g5];
+    ld.x2 g6, [a3 + g6];
+    ld.x2 g7, [a3 + g7];
+#if !WTX_DSSS_PULL
+    mv  a1, _wtx_bins;
+    mv  a2, _WTX_DSSS_AMP;
+#endif
+// (each p is 2-bit periodic: p << 8k keeps p's pattern above bit 8k, p >> (32 - 8k) is p's bits 8k-1..0)
+    st  [a1 + 0], g4;
+    sr  g0, g4, 24;
+    sl  g1, g5, 8;
+    or  g0, g0, g1;                 // p0 bits 7..0 | p1 bits 31..8
+    st  [a1 + 2], g0;
+    sr  g0, g5, 16;
+    sl  g1, g6, 16;
+    or  g0, g0, g1;                 // p1 bits 15..0 | p2 bits 31..16
+    st  [a1 + 4], g0;
+    sr  g0, g6, 8;
+    sl  g1, g7, 24;
+    or  g0, g0, g1;                 // p2 bits 23..0 | p3 bits 31..24
+    st  [a1 + 6], g0;
+    st  [a1 + 8], g7;
+    mv  a0, a1;
+    jmp _wtx_dmap;                  // (bits a0, out a1, amp a2, lines g0)
+    mv  g0, 3;
+    mv  a1, _wtx_ib;
+#if WTX_HT
+// ---- HT-mixed frames (docs/HT_TX.md): every slot >= 2 except 3 comes here (g0 = slot, g1 = BPSK scale, g2 = N_BPSC + 16,
+// g6 = data scale, g7 = &base[idx]). 2, 4 (L-LTF, L-SIG) go back to the legacy path; 5, 6 the HT-SIG: the legacy L-SIG
+// path from its mapper call (ws_map) with the carrier vector from the M4's TX command (WTX_HTSIG) and QBPSK (the
+// complex scale (0, g_bpsk): g1 = 0, a3 = g_bpsk; WTX_MAPTB's BPSK imaginary table is the real one); 7 the HT-STF = an
+// L-STF slot; 8 the HT-LTF and >= 9 DATA: ht_dat.
+ht_slot:
+    cmp g0, 5;
+    cmp g0, 7;
+    jmp.lo ws_sym2;                 // 2, 4 (g5 = 1, g1 = BPSK scale: as the legacy path has them there)
+    nop;
+    nop;
+    jmp.eq wtx_ipj;                 // 7: the HT-STF (IPPU: ib = the L-STF line x 3)
+    mv  g5, _wtx_ipf;
+    cmp g0, 8;
+    nop;
+    jmp.hs ht_dat;
+    sl  g3, g0, 2;                  // (HT-SIG: 4 slot; ht_dat loads g3 again)
+    mv  g4, WTX_HTSIG - 20;         // (slot 5 -> HT-SIG1, 6 -> HT-SIG2, 2 words = 4 half-words apart)
+    add g3, g3, g4;
+    mv  a3, g1;                     // QBPSK: the imaginary scale = g_bpsk ...
+    mv  a1, g3;
+    ld  g4, X(XS_DW);
+    mv  g1, 0;                      // ... the real one 0
+    ld  g6, [a1+0];
+    ld  g3, [a1+2];
+    mv  g5, 1;
+    mv  g7, g0;                     // (the slot: the legacy pilot words, TC, CP 16)
+    mv  a0, _wtx_bins;
+    st  _wtx_bins, g6;
+    st  _wtx_bins + 2, g3;
+    mv  g3, 0x48;
+    and g3, g3, g4;
+    jmp ws_map;
+    lfsr g4, g3;                    // the polarity step: p_1, p_2
+    nop;
+// HT-LTF (slot 8: the table WTX_HTLTF_CARR, BPSK, the L-LTF's pilot values, no polarity step) and DATA (>= 9: the TX bit
+// stage's carrier vector in place, N_BPSC, the data scale, pilots Psi rotated: sign mask 0x8 >> ((slot - 9) & 3), times
+// p_(slot - 6)), all through TCH: t[0..51] the HT carriers, t[52..55] the pilots k = -21, -7, 7, 21, t[56] = 0
+ht_dat:
+    sl  g5, g2, 29;
+    cmp g0, 8;
+    sr  g5, g5, 29;                 // N_BPSC
+    mv  g4, _WTX_HTLTF_CARR;
+    mv.eq g7, g4;                   // HT-LTF: the table
+    mv.eq g5, 1;
+    mv.ne g1, g6;                   // DATA: the data scale
+    mv  a1, g7;
+    mv  g3, _wtx_bins;
+    mv.ne g3, g7;                   // DATA: mapped in place (the FECU output buffer, VCPU DMEM, one line)
+    ld  g4, X(XS_DW);
+    ld  g2, [a1+0];
+    ld  g6, [a1+2];
+    mvS a0, g3;
+    mv  g7, g0;
+    mv  a3, 0;
+    st  _wtx_bins, g2;
+    st  _wtx_bins + 2, g6;
+    mv  g3, 0x48;
+    and g3, g3, g4;
+    mv  g6, g4;
+    lfsr g4, g3;
+    cmp g7, 8;
+    mv  a1, _wtx_t;
+    mv.eq g4, g6;                   // the HT-LTF takes no polarity step: DATA symbol 0 has p_3
+    jsr _wtx_map;
+    mv  g0, g5;
+    ld  g3, X(XS_PA);
+    mv  g5, g7;
+    sub g5, 9;
+    and g5, 3;
+    mv  g6, 8;
+    sr  g6, g6, g5;                 // Psi rotated: pilot i negative <=> bit i
+    btst g4, 0;
+    mv  g2, 0x8000;
+    mv  g5, 15;
+    xor.ne g6, g6, g5;              // p = -1: every pilot negated
+    or  g2, g2, g3;                 // -pa (SM16)
+    cmp g7, 8;
+    mv  g0, g3;
+    mv.eq g6, 2;                    // HT-LTF: the L-LTF's signs (+ - + + at -21, -7, 7, 21), no polarity
+    btst g6, 0;
+    nop;
+    mv.ne g0, g2;
+    btst g6, 1;
+    mv  g1, g3;
+    mv.ne g1, g2;
+    btst g6, 2;
+    mv  g5, g3;
+    mv.ne g5, g2;
+    btst g6, 3;
+    st  X(XS_DW), g4;
+    mv  g4, g3;
+    mv.ne g4, g2;
+    mv  g2, 0;
+    st  _wtx_t + 104, g0;
+    st  _wtx_t + 106, g1;
+    st  _wtx_t + 108, g5;
+    st  _wtx_t + 110, g4;
+    st  _wtx_t + 112, g2;
+    jsr wtx_ipj;                    // t -> ib through TCH
+    mv  g5, _wtx_ipch;
+    mv  a0, _wtx_ib;
+    jmp ws_post;                    // (CP 16: g7 >= 8; the T16 entry is _wtx_ipc + WI_ENT)
+    mv  g5, _wtx_ipc;
+    nop;
+#endif
+    .size _wifi_tx_slot, . - _wifi_tx_slot
+
+// ---------------------------------------------------------------------------------------------
+// void wifi_tx_interp(uint32_t *out /* a0 */): wtx_ib x4 -> 320 samples at 80 MSps, each + wtx_s.dc
+    .global _wifi_tx_interp
+    .type _wifi_tx_interp, @function
+_wifi_tx_interp:
+    mv  a1, _wtx_ib;
+    mv  a2, _wtx_hist;
+    ld  g1, X(XS_DC);               // tx_dc (host-written, see include/wifi_tx.h)
+    jsr _wtx_x4;                    // (out a0, in a1, n g0, history a2, taps a3, dc g1): + dc
+    mv  g0, 80;
+    mv  a3, _WTX_X4TAPS;            // (first read by the callee's 4th op)
+#if !WTX_DSSS_ONLY
+    jmp wtx_ipj;                    // IPPU: hist[17..32) = ib[65..80), the true last 15 samples (_wtx_iph)
+    mv  g5, _wtx_iph;
+    nop;
+#else
+    jmp _wtx_histfix;               // (history a0, ib a1): the true last 15 samples
+    mv  a0, _wtx_hist;
+    mv  a1, _wtx_ib;
+#endif
+    .size _wifi_tx_interp, . - _wifi_tx_interp
+
+#if !WTX_DSSS_ONLY
+// =============================================================================================
+// IPPU programs of the slot engine (block wtx_ipb, include/wtx_layout.h WI_*): one gather, three index lines.
+// Legacy (32-bit) addressing: every pointer is a word address in its bank; one DMEM line = 32 words.
+// Arguments (IPPUARGBASEADDR -> wtx_ipb + WI_ARG): +0 t = wtx_t (64 words, VCPU DMEM, line aligned), +1 ib = wtx_ib
+// (96 words, VCPU DMEM, line aligned), +2 B = wtx_ipb (IPPU DMEM, line aligned).
+//   ib[m] = t[idx[m]] for m < 64, ib[64..96) = ib[0..32), idx = the line at B + 32 + m1 (m1 set by the entry):
+//   _wtx_ipc  m1 = 32: TC   (the IFFT input: bin <- mapped carrier / pilot word / 0; ib line 2 is a don't-care)
+//   _wtx_ip16 m1 = 64: T16  (bit reversal + CP 16: the twin of wtx_scatter)
+//   _wtx_ip32 m1 = 96: T32  (bit reversal + CP 32: wtx_scatter32, the first L-LTF slot)
+// Method: the staged txs program of kernels/wifi_tx_fecu/ippu with the hardening of kernels/wifi_fe's _wfe_ig2: t is
+// copied into the block's staging lines S by 2 line loads from VCPU DMEM + 2 line stores into IPPU DMEM, the 64
+// vindirect loads (e32) read IPPU DMEM only (on silicon, vindirect from VCPU DMEM returned a wrong element about once
+// in 30-50 jobs; from IPPU DMEM 150 of 150 were exact: docs/FECU_TX.md 8); at least three instructions between a
+// line load and a change of r_wr_ptr / r_rd_ptr or a use of the loaded register.
+// =============================================================================================
+    .ippu
+    .section    .itext
+wtx_ipg:
+    ld      as0, +WA0;                      // t
+    ld      as1, +WA1;                      // ib
+    ld      as2, +WA2;                      // B
+    mv      mem_elem_rd_ptr, 0;
+    mv      mem_elem_wr_ptr, 0;
+    mv      m0, 32;                         // one line in words
+    mv      r_wr_ptr, 0;
+    mv      a0, as0;
+    nop;
+    ld.vcpu [a0]+m0, 0, normal, 0, normal;  // R0 = t[0..32)
+    mv      a1, as2;
+    nop;
+    nop;
+    nop;
+    mv      r_wr_ptr, 256;                  // R1 (nibble 256 of R1:R0)
+    ld.vcpu [a0]+0, 0, normal, 0, normal;   // R1 = t[32..64)
+    mv      r_rd_ptr, 0;
+    nop;
+    nop;
+    nop;
+    st.ippu [a1]+m0, 0, normal, 0, normal;  // S[0..32) = R0
+    mv      r_rd_ptr, 256;
+    st.ippu [a1]+m1, 0, normal, 0, normal;  // S[32..64) = R1; a1 -> the index line of this job
+    nop;
+    nop;
+    ld.ippu [a1]+0, 0, normal, 0, normal;   // R1 = idx[] (clears vindx_ptr)
+    mv      a1, as2;                        // S
+    mv      m0, 64;
+    mv      m1, 32;
+    nop;
+    set.loop 0, 32;
+    mv      r_wr_ptr, 0;
+    ld.ippu [a1]+0, 0, vindirect, +8, e32;  loop_begin 0;  loop_end 0;
+    mv      a0, as1;                        // ib
+    mv      r_rd_ptr, 0;
+    nop;
+    nop;
+    st.vcpu [a0]+m0, 0, normal, 0, normal;  // ib[0..32)
+    st.vcpu [a0]-m1, 0, normal, 0, normal;  // ib[64..96) = ib[0..32); a0 -> ib[32]
+    set.loop 0, 32;
+    mv      r_wr_ptr, 0;
+    ld.ippu [a1]+0, 0, vindirect, +8, e32;  loop_begin 0;  loop_end 0;
+    nop;
+    nop;
+    nop;
+    nop;
+    st.vcpu [a0]+0, 0, normal, 0, normal;   // ib[32..64)
+    rts;
+    nop;
+    nop;
+
+// The slot engine's three small jobs (2026-11-27, docs/HT_PRAM_PLAN.md item 3; arguments +4 hist, +5 the L-STF line,
+// written by wifi_tx_init): _wtx_ipz hist = 0 and falls into _wtx_ipz2 ib = 0 (wifi_tx_interp_reset, wifi_tx_idle; the
+// AU loops of the DSSS-only build), _wtx_ipf ib[0..96) = the L-STF line x 3 (wtx_fill3), _wtx_iph hist[17..32) =
+// ib[65..80) (wtx_histfix). As the gathers: >= 6 instructions between an argument load and its use, >= 3 between a
+// line load and a use of its register.
+    .global     _wtx_ipz
+    .type       _wtx_ipz, %function
+_wtx_ipz:
+    ld      as0, +WA4;                      // hist
+    clr     r0;
+    mv      r_rd_ptr, 0;
+    nop;
+    nop;
+    nop;
+    mv      a0, as0;
+    nop;
+    st.vcpu [a0]+0, 0, normal, 0, normal;   // hist = 0 (one line)
+    .size   _wtx_ipz, . - _wtx_ipz          // (falls through)
+    .global     _wtx_ipz2
+    .type       _wtx_ipz2, %function
+_wtx_ipz2:
+    ld      as1, +WA1;                      // ib
+    clr     r0;
+    mv      r_rd_ptr, 0;
+    mv      m0, 32;
+    nop;
+    nop;
+    mv      a1, as1;
+    nop;
+    st.vcpu [a1]+m0, 0, normal, 0, normal;  // ib = 0 (three lines)
+    st.vcpu [a1]+m0, 0, normal, 0, normal;
+    st.vcpu [a1]+m0, 0, normal, 0, normal;
+    done;
+    nop;
+    nop;
+    .size   _wtx_ipz2, . - _wtx_ipz2
+
+    .global     _wtx_ipf
+    .type       _wtx_ipf, %function
+_wtx_ipf:
+    ld      as0, +WA5;                      // the L-STF line
+    ld      as1, +WA1;                      // ib
+    mv      m0, 32;
+    mv      r_wr_ptr, 0;
+    mv      r_rd_ptr, 0;
+    nop;
+    mv      a0, as0;
+    nop;
+    ld.vcpu [a0]+0, 0, normal, 0, normal;   // R0 = the line
+    mv      a1, as1;
+    nop;
+    nop;
+    nop;
+    st.vcpu [a1]+m0, 0, normal, 0, normal;  // ib[0..96) = line, line, line
+    st.vcpu [a1]+m0, 0, normal, 0, normal;
+    st.vcpu [a1]+m0, 0, normal, 0, normal;
+    done;
+    nop;
+    nop;
+    .size   _wtx_ipf, . - _wtx_ipf
+
+    .global     _wtx_iph
+    .type       _wtx_iph, %function
+_wtx_iph:
+    ld      as0, +WA1;                      // ib
+    ld      as1, +WA4;                      // hist
+    mv      mem_elem_rd_ptr, 0;
+    mv      mem_elem_wr_ptr, 0;
+    mv      r_wr_ptr, 0;
+    nop;
+    mv      a0, as0;
+    add     a0, 64;
+    ld.vcpu [a0]+0, 0, normal, 0, normal;   // R0 = ib[64..96)
+    mv      a1, as1;
+    add     a1, 17;
+    nop;
+    mv      r_rd_ptr, 8;                    // R0 word 1 = ib[65]
+    set.loop 0, 15;
+    nop;
+    st.vcpu [a1]+1, 0, normal, +8, e32;     loop_begin 0;  loop_end 0;
+    done;
+    nop;
+    nop;
+    .size   _wtx_iph, . - _wtx_iph
+
+    .global     _wtx_ipc
+    .type       _wtx_ipc, %function
+_wtx_ipc:
+    jsr     wtx_ipg;
+    mv      m1, 32;
+    nop;
+    done;
+    nop;
+    nop;
+    .size   _wtx_ipc, . - _wtx_ipc
+
+    .global     _wtx_ip16
+    .type       _wtx_ip16, %function
+_wtx_ip16:
+    jsr     wtx_ipg;
+    mv      m1, 64;
+    nop;
+    done;
+    nop;
+    nop;
+    .size   _wtx_ip16, . - _wtx_ip16
+
+    .global     _wtx_ip32
+    .type       _wtx_ip32, %function
+_wtx_ip32:
+    jsr     wtx_ipg;
+    mv      m1, 96;
+    nop;
+    done;
+    nop;
+    nop;
+    .size   _wtx_ip32, . - _wtx_ip32
+#if WTX_HT
+    .global     _wtx_ipch
+    .type       _wtx_ipch, %function
+_wtx_ipch:                                  // (-DWTX_HT=1) m1 = 128: TCH, the HT IFFT input
+    jsr     wtx_ipg;
+    mv      m1, 128;
+    nop;
+    done;
+    nop;
+    nop;
+    .size   _wtx_ipch, . - _wtx_ipch
+#endif
+    .vcpu
+#endif // !WTX_DSSS_ONLY
+#endif

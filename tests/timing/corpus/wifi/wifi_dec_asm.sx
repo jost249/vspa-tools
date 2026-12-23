@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// =============================================================================
+// wifi_dec_asm.sx -- the two hand-scheduled hot paths of wifi_dec (VSPA2 scalar code).
+//   wifi_dec_push_symbol  frame-mode fast path, tail-jumps into the de-interleaver
+//   wifi_dec_post_crc     steady state of the fused frame-end pass
+// (the de-interleavers themselves are generated: src/wifi_dec_deint.sx)
+//
+// -----------------------------------------------------------------------------
+// void wifi_dec_push_symbol(wifiDecFrameT *f /* a0 */, const uint32_t *llr /* a1 */)
+// Frame mode with symbols left: sym_left--, llr_wr += nw, then jmp f->deint(llr, old
+// llr_wr) (the de-interleaver's rts returns to our caller). Everything else (stream mode,
+// sym_left == 0) jumps to the C path wifi_dec_push_slow(f, llr) with a0/a1 untouched.
+// Struct offsets (half-words) are checked at compile time in wifi_dec.c.
+// C reference: wifi_dec_push_slow() (-DWIFI_DEC_PUSH_C builds it as the entry point).
+// -----------------------------------------------------------------------------
+#include "wifi_dec_fint.h"           // (the FECU_INT build's default: WIFI_DEC_CRC_NIBBLE)
+#if !defined(WIFI_DEC_PUSH_C) && !(defined(WIFI_DEC_FECU_INT) && WIFI_DEC_FECU_INT)
+#define F_SYM_LEFT  12
+#define F_FLAGS     16
+#define F_NW        18
+#define F_LLR_WR    20
+#define F_DEINT     22
+    .section .text
+    .global _wifi_dec_push_symbol
+    .type _wifi_dec_push_symbol, @function
+_wifi_dec_push_symbol:
+    ld  g0,[a0+F_SYM_LEFT];
+    ld  g1,[a0+F_FLAGS];
+    ld  g2,[a0+F_LLR_WR];
+    ld  g3,[a0+F_NW];
+    ld  g4,[a0+F_DEINT];
+    cmp g0,+0;
+    and g5,g1,+2;                   // WIFI_DEC_F_STREAM
+    jmp.eq _wifi_dec_push_slow;
+    sub g0,+1;                      // delay slot (harmless if taken)
+    cmp g5,+0;                      // delay slot
+    sl  g3,g3,+1;                   // words -> half-words
+    jmp.ne _wifi_dec_push_slow;
+    add g6,g2,g3;                   // delay slot: new llr_wr
+    fnop;                           // delay slot
+    st  [a0+F_SYM_LEFT],g0;
+    st  [a0+F_LLR_WR],g6;
+    jmp g4;                         // tail call: deint(llr, old llr_wr)
+    mv  a0,a1;                      // delay slot: in  = llr
+    mv  a1,g2;                      // delay slot: out = old llr_wr
+    .size _wifi_dec_push_symbol, . - _wifi_dec_push_symbol
+#endif
+
+// -----------------------------------------------------------------------------
+// void wifi_dec_post_crc(uint32_t *o /* a0 */, const uint32_t *crc_tab /* a1 */,
+//                        uint32_t *st /* a2 */, uint32_t n /* g0, >= 1 */)
+//
+// st[0..3] = { a = W_{j+1}, b = W_j, d0, x } of wifiDecPostT (s1, s2, d0, crc), o = &out[j].
+// Per word j (n times), in place:
+//     d1 = o[j+1] ^ a                    descramble stream word j+1 (a = 0 in FECU mode)
+//     p  = (d0 >> 16) | (d1 << 16)       PSDU word j
+//     o[j] = p
+//     x ^= p; 4 x { x = T[x & 0xFF] ^ (x >> 8) }   CRC-32, 256-entry table
+//     a, b = a ^ (b >> 8) ^ (a << 24), a          scrambler word recurrence
+//     d0 = d1
+// C reference: the steady-state loop of post_run() in wifi_dec.c (-DWIFI_DEC_POST_C).
+// -----------------------------------------------------------------------------
+// Schedule: 30 OpS per word, 1 fnop; the CRC chain (and -> ld -> xor = 6 cycles per
+// octet) is the critical path, everything else fills its load shadows. ld latency 4.
+// Registers: g1 a, g0 b, g2 d0, g3 x, g4 raw (preloaded), g5..g7 temporaries.
+// =============================================================================
+#if !defined(WIFI_DEC_POST_C) && !defined(WIFI_DEC_CRC_NIBBLE)
+    .section .text
+    .global _wifi_dec_post_crc
+    .type _wifi_dec_post_crc, @function
+_wifi_dec_post_crc:
+    set.loop g0, LSP, LEP;
+    ld g1,[a2+0];                 // a
+    ld g0,[a2+2];                 // b   (loop count already latched)
+    ld g2,[a2+4];                 // d0
+    ld g3,[a2+6];                 // x
+    ld g4,[a0+2];                 // raw o[j+1]
+    fnop;
+    fnop;
+    fnop;
+LSP:
+    sr  g5,g2,+16;                    loop_begin;   // t  = d0 >> 16
+    xor g2,g4,g1;                                   // d1 = raw ^ a   (next d0)
+    sl  g6,g2,+16;                                  // u  = d1 << 16
+    or  g5,g5,g6;                                   // p
+    xor g3,g3,g5;                                   // x ^= p
+    st  [a0]+2,g5;                                  // o[j] = p, a0 -> word j+1
+    and g6,g3,+255;                                 // octet 0
+    ld.x2 g7,[a1+g6];
+    ld  g4,[a0+2];                                  // preload raw o[j+2]
+    sr  g3,g3,+8;
+    sr  g5,g0,+8;                                   // scr: b >> 8
+    xor g3,g3,g7;
+    and g6,g3,+255;                                 // octet 1
+    ld.x2 g7,[a1+g6];
+    sr  g3,g3,+8;
+    xor g5,g5,g1;                                   // scr: ^ a
+    sl  g0,g1,+24;                                  // scr: a << 24 (b is free)
+    xor g3,g3,g7;
+    and g6,g3,+255;                                 // octet 2
+    ld.x2 g7,[a1+g6];
+    sr  g3,g3,+8;
+    xor g5,g5,g0;                                   // scr: new word
+    mv  g0,g1;                                      // b = a
+    xor g3,g3,g7;
+    and g6,g3,+255;                                 // octet 3
+    ld.x2 g7,[a1+g6];
+    sr  g3,g3,+8;
+    mv  g1,g5;                                      // a = new
+    fnop;
+LEP:
+    xor g3,g3,g7;                     loop_end;
+    st [a2+0],g1;
+    st [a2+2],g0;
+    rts;
+    st [a2+4],g2;
+    st [a2+6],g3;
+    .size _wifi_dec_post_crc, . - _wifi_dec_post_crc
+#endif
+
+// -----------------------------------------------------------------------------
+// The same with the 16-entry tables (-DWIFI_DEC_CRC_NIBBLE, the default of the FECU_INT decoder; A = WIFI_DEC_CRCA =
+// T[0..15] at a1 (the caller's table argument), B = WIFI_DEC_CRC4 = T[16 n] at a8, src/wifi_dec_tables.c):
+//     x ^= p; 4 x { x = A[x & 0xF] ^ B[(x >> 4) & 0xF] ^ (x >> 8) }
+// The four octet steps are an inner hardware loop (9 ops each: the two lookups are independent; the 16-entry
+// one-table form until 2026-11-25 took 12 per octet), so the routine is smaller than the unrolled 256-entry loop
+// above; 44 cycles per word in the FECU_INT build, 50 with the scrambler recurrence (frame / VSPA-descrambler
+// builds). In the FECU_INT build the scrambler words stay 0 (src/wifi_dec.c post_run), so the recurrence is not
+// computed there. Registers as above; clobbers a8 (as the C ABI allows).
+// -----------------------------------------------------------------------------
+#if !defined(WIFI_DEC_POST_C) && defined(WIFI_DEC_CRC_NIBBLE) && !FD_RING
+    .section .text
+    .global _wifi_dec_post_crc
+    .type _wifi_dec_post_crc, @function
+_wifi_dec_post_crc:
+    set.loop g0, LSPN, LEPN;
+    ld g1,[a2+0];                 // a
+    ld g0,[a2+2];                 // b   (loop count already latched)
+    ld g2,[a2+4];                 // d0
+    ld g3,[a2+6];                 // x
+    ld g4,[a0+2];                 // raw o[j+1]
+    mv  a8,_WIFI_DEC_CRC4;        // B (a loaded register is usable 3 packets later: g2 here, g4 in the loop)
+    fnop;
+    sr  g5,g2,+16;                // t = d0 >> 16 of the first word (each word computes the next one's)
+LSPN:
+    xor g2,g4,g1;                     loop_begin;   // d1 = raw ^ a   (next d0)
+    sl  g6,g2,+16;                                  // u  = d1 << 16
+    or  g5,g5,g6;                                   // p
+    xor g3,g3,g5;                                   // x ^= p
+    st  [a0]+2,g5;                                  // o[j] = p, a0 -> word j+1
+    set.loop 4, NBP, NEP;
+    ld  g4,[a0+2];                                  // preload raw o[j+2]
+NBP:
+    and g6,g3,+15;                    loop_begin;   // x = A[x & 15] ^ B[(x >> 4) & 15] ^ (x >> 8)
+    sr  g7,g3,+4;
+    ld.x2 g6,[a1+g6];
+    and g7,g7,+15;
+    ld.x2 g7,[a8+g7];
+    sr  g3,g3,+8;
+    xor g3,g3,g6;
+    nop;
+NEP:
+    xor g3,g3,g7;                     loop_end;
+#if !(defined(WIFI_DEC_FECU_INT) && WIFI_DEC_FECU_INT)
+    sr  g5,g0,+8;                                   // scr: b >> 8
+    xor g5,g5,g1;                                   // scr: ^ a
+    sl  g0,g1,+24;                                  // scr: a << 24 (b is free)
+    xor g5,g5,g0;                                   // scr: new word
+    mv  g0,g1;                                      // b = a
+    mv  g1,g5;                                      // a = new
+#endif
+LEPN:
+    sr  g5,g2,+16;                    loop_end;     // t of the next word
+    st [a2+0],g1;
+    st [a2+2],g0;
+    rts;
+    st [a2+4],g2;
+    st [a2+6],g3;
+    .size _wifi_dec_post_crc, . - _wifi_dec_post_crc
+#endif
+
+// -----------------------------------------------------------------------------
+// The ring variant (FD_RING: the FECU_INT build with WIFI_DEC_MAX_PSDU > 508, include/wifi_dec.h):
+// void wifi_dec_post_crc(uint32_t *o /* ignored */, tab /* a1 */, st /* a2 */, n /* g0 */): PSDU word j at M(j)
+// of wifi_dec_out, stream word j + 1 read at M(j + 1) (64 after 127), so no caller splits a span at the wrap.
+// The FECU descrambles, so the scrambler words are unused: st[0] / st[1] (post.s1 / s2, 0 / 2 at the frame start)
+// hold the ring indices 2 M(j) / 2 M(j + 1) of the next word instead (half-words from wifi_dec_out): g1 (store),
+// g0 (load); next index x' = x + 2 - (((x + 2) & 256) >> 1) (128 -> 64 without flags or a constant). Per word 5
+// ops more than the linear loop.
+// -----------------------------------------------------------------------------
+#if !defined(WIFI_DEC_POST_C) && defined(WIFI_DEC_CRC_NIBBLE) && FD_RING && defined(WIFI_DEC_INPLACE) && WIFI_DEC_INPLACE
+// (in place: the FECU wrote the PSDU words where they belong; the CRC only, the FCS through the register too)
+    .section .text
+    .global _wifi_dec_post_crc
+    .type _wifi_dec_post_crc, @function
+_wifi_dec_post_crc:
+    set.loop g0, LSPR, LEPR;
+    mv  a0,_wifi_dec_out;
+    ld  g1,[a2+0];                // 2 M(j)
+    ld  g3,[a2+6];                // x
+    mv  a8,_WIFI_DEC_CRC4;        // B
+    fnop;
+LSPR:
+    ld  g4,[a0+g1];                   loop_begin;   // p = o[M(j)] (the FECU wrote it there)
+    add g1,+2;
+    and g7,g1,+256;
+    sr  g7,g7,+1;
+    sub g1,g1,g7;                                   // M(j+1): word 128 -> 64
+    set.loop 4, NBR, NER;
+    xor g3,g3,g4;                                   // x ^= p
+NBR:
+    and g6,g3,+15;                    loop_begin;   // x = A[x & 15] ^ B[(x >> 4) & 15] ^ (x >> 8)
+    sr  g7,g3,+4;
+    ld.x2 g6,[a1+g6];
+    and g7,g7,+15;
+    ld.x2 g7,[a8+g7];
+    sr  g3,g3,+8;
+    xor g3,g3,g6;
+    nop;
+NER:
+    xor g3,g3,g7;                     loop_end;
+LEPR:
+    st [a2+0],g1;                     loop_end;     // the index of the next call
+    rts;
+    st [a2+6],g3;
+    nop;
+    .size _wifi_dec_post_crc, . - _wifi_dec_post_crc
+#elif !defined(WIFI_DEC_POST_C) && defined(WIFI_DEC_CRC_NIBBLE) && FD_RING
+    .section .text
+    .global _wifi_dec_post_crc
+    .type _wifi_dec_post_crc, @function
+_wifi_dec_post_crc:
+    set.loop g0, LSPR, LEPR;
+    mv  a0,_wifi_dec_out;
+    ld  g0,[a2+2];                // 2 M(j + 1)
+    ld  g1,[a2+0];                // 2 M(j)
+    ld  g2,[a2+4];                // d0
+    ld  g3,[a2+6];                // x
+    ld  g4,[a0+g0];               // raw o[M(j+1)] (usable 4 ops later: the loop's first op)
+    mv  a8,_WIFI_DEC_CRC4;        // B (as the linear variant)
+    sr  g5,g2,+16;                // t = d0 >> 16 of the first word
+    fnop;
+LSPR:
+    sl  g6,g4,+16;                    loop_begin;   // u = d1 << 16 (d1 = raw)
+    or  g5,g5,g6;                                   // p
+    st  [a0+g1],g5;                                 // o[M(j)] = p
+    mv  g1,g0;                                      // M(j+1): the next PSDU word's slot
+    add g0,+2;
+    xor g3,g3,g5;                                   // x ^= p
+    and g7,g0,+256;
+    sr  g7,g7,+1;
+    sub g0,g0,g7;                                   // M(j+2): word 128 -> 64
+    mv  g2,g4;                                      // d0 = d1
+    set.loop 4, NBR, NER;
+    ld  g4,[a0+g0];                                 // preload raw o[M(j+2)]
+NBR:
+    and g6,g3,+15;                    loop_begin;   // x = A[x & 15] ^ B[(x >> 4) & 15] ^ (x >> 8)
+    sr  g7,g3,+4;
+    ld.x2 g6,[a1+g6];
+    and g7,g7,+15;
+    ld.x2 g7,[a8+g7];
+    sr  g3,g3,+8;
+    xor g3,g3,g6;
+    nop;
+NER:
+    xor g3,g3,g7;                     loop_end;
+LEPR:
+    sr  g5,g2,+16;                    loop_end;     // t of the next word
+    st [a2+0],g1;                                   // the indices of the next call
+    st [a2+2],g0;
+    rts;
+    st [a2+4],g2;
+    st [a2+6],g3;
+    .size _wifi_dec_post_crc, . - _wifi_dec_post_crc
+#endif

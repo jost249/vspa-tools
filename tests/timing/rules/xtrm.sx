@@ -1,0 +1,57 @@
+// Rule tests for T17-xtrm-use (docs/RULES.md): an `xtrm` result is seen only after a latency
+// that depends on N, the mode and S2prec (🧪 ISS 2026-12-22). half, all, N = 32: from the 8th
+// bundle on; single, all, N = 32: from the 7th; half, even, N = 128: from the 10th.
+    .section .text
+    .global _t
+_t:
+    set.prec half, half, half, single, single;
+    set.VRAptr rS2, 0;
+    set.VRAincr rS2, 32;
+    set.xtrm signed, max, all, index, 32;
+    nop;
+    xtrm g3;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    mv g4, g3;              // expect T17-xtrm-use
+    mv g4, g3;
+    xtrm a4, g5;
+    mv a5, a4;              // expect T17-xtrm-use
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    mv g6, g5;
+    set.prec single, single, single, single, single;
+    set.xtrm signed, max, all, index, 32;
+    nop;
+    xtrm g3;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    mv g4, g3;              // expect T17-xtrm-use
+    mv g4, g3;
+    set.prec half, half, half, single, single;
+    set.xtrm signed, max, even, index, 128;
+    nop;
+    xtrm g3;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    mv g4, g3;              // expect T17-xtrm-use
+    mv g4, g3;
+    rts;
+    nop;
+    nop;

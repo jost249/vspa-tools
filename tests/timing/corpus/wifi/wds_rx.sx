@@ -1,0 +1,1337 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// wds_rx -- the 802.11b DSSS receiver state machine in hand assembly (VSPA2 scalar code; the AU
+// kernels are in src/wds_au.sx, the CORDIC in src/wifi_cordic_asm.sx).  Bit-exact twin:
+// python/wifi_dsss_model.py (class Rx); API include/wifi_dsss.h; layout include/wds_layout.h;
+// design doc/wifi_dsss.md.
+//
+// Toolchain / pipeline rules this file is written to (measured on the ISS, doc/wifi_dsss.md):
+//  - two consecutive short scalar ops (OpS) share one 8-byte program word (halfword format; they
+//    still take one cycle each); not in jump delay slots, not inside hardware loops, not with
+//    OpD forms (32-bit immediates, label addresses) or OpB forms (mvB, set.*);
+//  - an op and 'rts' share one packet ("op; rts;");
+//  - a load / mpy result is usable 4 ops later (3 ops in between), div / mod 8 ops later;
+//  - a predicated op or a conditional jump reads the flags as left by the op two before it, so
+//    "cmp a; cmp b; op.cc (a); op.cc (b)" works and "cmp; x; jmp.cc" is the shortest jump;
+//  - 'and gX, imm16' masks only the low halfword (bits 31..16 are kept): masks are shifts here;
+//  - shifts by a register use the count mod 32.
+// Work items: search dump d is decided at t = 320 d + 339, lock block at t = n0 + 20 nb + 1;
+// wds_push runs them in sample-time order (ties: the dump first).
+// Work budget (2026-11-23).  The receivers share one budget per pushed segment (wrt_left, cycles; the
+// OFDM glue sets it, kernels/wifi_fe charges its units first).  Here the units are: a decided search
+// dump (not decided while searching and the OFDM receiver demodulates a frame: wrt_hold), a block's E/P/L
+// pass, and the rest of the block (block pass, bits, loops; S_PH = 1 between the two: it reads no ring
+// sample).  A unit runs when the budget covers its cost or when it cannot wait
+// (wbud): the ring would lose its samples at the next push, or -- the block's rest -- the next block is
+// due before the next push or a decided dump behind it cannot wait.  Otherwise the push returns and the
+// unit runs at the next one; no result depends on it.  On return wrt_resv = the cost of the units that
+// will not be able to wait at the next push, which the OFDM glue leaves out of the front end's share.
+// Registers: g0..g11, a0..a11 are scratch here (g8..g11 saved by wds_push); a8 = &wds_IO and
+// a9 = the block outputs during a push.  The AU kernels use g0..g7 and a0..a6 only.
+//
+// The bit path is word-wise.  A block's symbols are consumed in segments: a run of symbols that
+// one state consumes with one modulation.  The segment's decisions are packed into one word
+// (newest bit at 31) and descrambled as a word; then LOCK scans the descrambled bits for the SFD
+// (bit by bit, after a fast reject while the window and the new bits are all ones / all zeros),
+// and HDR / PSDU append them to an output word stream (the "sink": the header words in wds_S,
+// then the caller's PSDU buffer) and run the reflected CRC over them (CRC-16 0x8408 for the
+// header, CRC-32 for the PSDU) with the word trick: C ^= bits, then one shift step per bit.  A
+// state that ends inside a block ends its segment exactly there (HDR / PSDU know how many bits
+// they need, LOCK rewinds to the symbol after the SFD); the next segment uses the new modulation.
+#include "wds_layout.h"
+
+#define RMASK      (WDS_RING_N - 1)
+#define RING_HW    (2 * WDS_RING_N)
+#define PATL       0xF3A0FF        // 8 ones + long SFD, window >> 8 (newest bit at bit 23)
+#define PATS       0x05CF00        // 8 zeros + short SFD
+#define RESIDUE    0xDEBB20E3      // CRC-32 residue
+#define CRC32P     0xEDB88320
+#define RES16      0xF0B8          // CRC-16 residue, reflected (0x1D0F bit-reversed)
+#define CRC16P     0x8408          // CRC-16 CCITT, reflected
+#define S(o)       _wds_S + (o)
+#define FR(o)      _wds_FR + (o)
+#define DET(o)     _wds_DET + (o)
+#define IOA(o)     _wds_IO + (o)
+
+    .section .text
+
+// ---------------------------------------------------------------------------------------------
+// void wds_init(const uint32_t *ring /* a0 */, uint32_t *psdu /* a1 */, uint32_t max /* g0 */)
+    .global _wds_init
+    .type _wds_init, @function
+_wds_init:
+#if !WSTA_M4BOOT                    // (one-shot lifecycle: ring, PSDU buffer and its limit are constants of the DMEM image)
+    mvB g1, a0;
+    mvB g2, a1;
+    st S(S_RING), g1;
+    st S(S_PSDU), g2;
+    st S(S_PMAX), g0;
+#endif
+    mv g3, 0;
+    st S(S_SDUMP), g3;
+    st S(S_ST), g3;
+    st S(S_PH), g3;
+#ifdef WDS_GATE_FIX
+    st S(S_GATE), g3;
+#endif
+    st S(S_D), g3; rts;
+    st FR(FR_SEQ), g3;
+    st DET(DET_SEQ), g3;
+    .size _wds_init, . - _wds_init
+
+// const wds_frame_t *wds_frame(void), const wds_det_t *wds_det(void), int wds_state(void),
+// uint32_t wds_octets(void) (PSDU octets of the frame in progress, 0 unless in WDS_ST_PSDU)
+    .global _wds_frame
+    .type _wds_frame, @function
+_wds_frame:
+    mv a0, _wds_FR; rts;
+    nop;                            // (2nd delay slot: wds_state's load, harmless here)
+    .size _wds_frame, . - _wds_frame
+    .global _wds_state
+    .type _wds_state, @function
+_wds_state:
+    ld g0, S(S_ST);
+    nop; rts;
+    nop;
+    nop;
+    .size _wds_state, . - _wds_state
+    .global _wds_det
+    .type _wds_det, @function
+_wds_det:
+    mv a0, _wds_DET; rts;
+    nop;                            // (2nd delay slot: wds_octets' first load, harmless here)
+    .size _wds_det, . - _wds_det
+    .global _wds_octets
+    .type _wds_octets, @function
+_wds_octets:
+    ld g1, S(S_ST);
+    ld g2, S(S_NOCT);
+    ld g3, S(S_CNT);
+    nop;
+    cmp g1, 3;
+    sl g0, g2, 3;
+    sub g0, g0, g3;                 // PSDU bits decoded
+    sr g0, g0, 3; rts;
+    sub.ne g0, g0, g0;
+    nop;
+    .size _wds_octets, . - _wds_octets
+
+// ---------------------------------------------------------------------------------------------
+// void wds_push(uint32_t nw /* g0 */)
+// Two entries: _wds_push (C ABI) jumps to _wds_push_p with the two budget loads in its delay slots; the station core
+// calls _wds_push_p with them in its own call's slots (`jsr.eq _wds_push_p; ld g1, _wrt_resv; ld g2, _wrt_left`:
+// harmless when the call is not taken), so the image drops the C entry (the linker strips functions nobody
+// references by their symbol; the jump keeps _wds_push_p alive wherever only the C entry is called).
+    .global _wds_push
+    .type _wds_push, @function
+_wds_push:
+    jmp _wds_push_p;
+    ld g1, _wrt_resv;               // what the front end left for the units that cannot wait
+    ld g2, _wrt_left;
+    .size _wds_push, . - _wds_push
+    .global _wds_push_p
+    .type _wds_push_p, @function
+_wds_push_p:                        // (g1 = _wrt_resv, g2 = _wrt_left, loaded at least two ops ago)
+#if WSTA_NOSAVE                     // (the station image: no g8..g11 save, docs/VSPA_2KB_PLAN.md item 24)
+    st S(S_NW), g0;
+#else
+    add sp, 128;
+    st S(S_NW), g0;
+    stm [sp-64], g8, g9, g10, g11;
+#endif
+#ifndef WDS_YIELD
+    mv a8, _wds_IO;                 // (with the yield: set behind it, in push_lp)
+#endif
+    mv g3, 0;
+    add g2, g2, g1;
+    st _wrt_resv, g3;
+    st _wrt_left, g2;
+push_lp:
+#ifdef WDS_YIELD
+// -DWDS_YIELD=<symbol> (the station image: -DWDS_YIELD=_wsta_dsss_yield): the station's yield before every work unit
+// -- while it transmits, it posts the next ADC read and services the TX engine (a playing ACK needs its next slot
+// within 4 us; a push can take longer). It must preserve g8..g11 (C ABI): the two callee-saved loads of the push
+// loop sit in its delay slots (the yield touches no DSSS state); a8 is set again behind it, a9 is not live here.
+    jsr WDS_YIELD;
+    ld g8, S(S_NW);
+    ld g10, S(S_D);
+    ld g1, S(S_SDUMP);
+    ld g3, S(S_ST);
+    ld g2, S(S_TB);
+    mv a8, _wds_IO;                 // (the load-use filler of g1)
+#else
+    ld g1, S(S_SDUMP);
+    ld g8, S(S_NW);
+    ld g3, S(S_ST);
+    ld g2, S(S_TB);
+    ld g10, S(S_D);
+#endif
+    add g1, 339;                    // td = s_dump + 339
+    cmp g3, 0;
+    sub g5, g8, g1;                 // nw - td
+    mv.eq g2, g1;                   // searching: tb := td (no block) (the flags of cmp g3, 0)
+    sub g6, g2, g1;                 // tb - td
+    or g6, g5, g6;
+    cmp g6, 0;
+    sub g7, g8, g2;                 // nw - tb
+    jmp.ge do_dump;                 // dump computable and not after the block
+    cmp g7, 0;
+    sub g1, 339;                    // s_dump (do_dump)
+    jmp.ge do_block;
+    ld g3, S(S_NB);                 // (do_block's first loads; harmless here)
+    ld g4, S(S_N0);
+// return: wrt_resv = the units that cannot wait at the next push (nw + 128): a decided dump whose first
+// sample would then be more than RING - 128 back, the E/P/L pass of a block likewise, a block's rest
+push_ret:
+    ld g8, S(S_NW);
+    ld g1, S(S_SDUMP);
+    ld g3, S(S_ST);
+    ld g5, _wrt_hold;
+    ld g4, S(S_N0);
+    mv g0, 0;
+    mv g7, WDS_C_DUMP;
+    sub g1, g8, g1;                 // nw - s_dump
+    cmp g3, 0;
+    cmp g1, WDS_RING_N - 2 * WDS_CHUNK;
+    jmp.ne pr_lock;
+    mv.le g7, g0;                   // the dump can wait
+    cmp g5, 0;                      // searching: every dump is decided unless the OFDM receiver holds the medium
+    nop;
+    mv.ne g7, g0;
+pr_st:
+#if WSTA_NOSAVE
+    rts;
+    st _wrt_resv, g7;
+    nop;
+#else
+    sub sp, 128; rts;
+    st _wrt_resv, g7;
+    ldm g8, g9, g10, g11, [sp+64];
+#endif
+pr_lock:                            // locked: every fourth dump is decided; the block's E/P/L pass or its rest
+    ld g5, S(S_D);
+    ld g2, S(S_PH);
+    sub g4, g8, g4;                 // nw - n0 (lint:ok: pr_lock is reached by the jump, not after the ldm)
+    mv g6, WDS_C_EPL;
+    cmp g4, WDS_RING_N - 2 * WDS_CHUNK - 1;
+    sl g5, g5, 30;                  // d & 3
+    mv.le g6, g0;
+    cmp g5, 0;
+    cmp g2, 0;
+    mv.ne g7, g0;                   // not a decided dump
+    mv g5, WDS_C_REST;
+    jmp pr_st;
+    mv.ne g6, g5;                   // a block's rest is waiting (flags of cmp g2, 0)
+    add g7, g7, g6;
+
+// ---------------------------------------------------------------------------------------------
+// search dump: wds_search, the detection decision, re-acquisition, lock start.  The dump index
+// and start advance first (the taps report d = S_D - 1).  In: g1 = s_dump, g3 = st, g10 = d.
+do_dump:
+#ifdef WDS_GATE
+    ld g7, _wrt_hold;
+    ld g6, S(S_GATE);
+    sl g5, g10, 30;
+    cmp g3, 0;
+    ld g9, S(S_N0);                 // (g9, g4: the search's, kept by wbud)
+    mv.eq g5, g7;                   // searching: every dump is decided, unless the OFDM receiver holds the medium ...
+    mv.ne g6, g1;                   // (locked: no gate)
+    sub g6, g1, g6;                 // s_dump - gate
+    sr.s g6, g6, 31;
+    or g5, g5, g6;                  // ... or the dump starts before the resume point of the last frame
+    cmp g5, 0;
+#else
+    ld g7, _wrt_hold;
+    sl g5, g10, 30;
+    cmp g3, 0;
+    ld g9, S(S_N0);                 // (g9, g4: the search's, kept by wbud)
+    mv.eq g5, g7;                   // searching: every dump is decided, unless the OFDM receiver holds the medium
+    cmp g5, 0;
+#endif
+#ifdef WDS_RING_ADDR
+    mv g4, WDS_RING_ADDR;
+#else
+    ld g4, S(S_RING);
+#endif
+    jmp.eq wbud;                    // a decided dump is a unit (g1 = s_dump, its first sample)
+    mv g11, dd_go;
+    mv g0, WDS_C_DUMP;
+// dd_go: the dump index and start advance.  The flags tell the two entries apart: from do_dump's fall-through
+// (not decided) they are those of its cmp g5, 0 (ne); from wbud (a decided dump whose unit runs) those of its
+// cmp g6, g11 with g6 = g11 = dd_go (eq).  No op below sets flags before the jump.
+dd_go:
+    add g10, 1;
+    sl g6, g1, 32 - WDS_RING_LOG2;
+    st S(S_D), g10;
+    mv g10, g3;                     // g10 = st from here on (survives the kernels)
+    mv g7, g1;
+    add g7, 320;
+    jmp.ne push_lp;                 // not decided (locked: only every 4th dump is) lint:ok (the entry's flags)
+    st S(S_SDUMP), g7;
+    sr g6, g6, 31 - WDS_RING_LOG2;
+#ifdef WDS_GATE
+    st S(S_GATE), g1;               // (a decided dump: the gate follows, so it never goes stale across the 2^31 wrap)
+#endif
+    sub g9, g9, g1;                 // n0 - s_dump (> 0 while locked)
+    add g6, g6, g4;
+    mod g9, 20;                     // phl = n0 mod 20 (s_dump is a multiple of 20)
+    mvS a0, a8;
+    mvS a1, g6;
+    jsr _wds_search;
+    mvS a2, g4;
+    mv g0, RING_HW;
+    ld g11, IOA(AF_F);              // f
+    ld g2, IOA(AF_T);               // T (F32 bits)
+    mvB g5, a8;
+    cmp g10, 0;
+    sl g4, g11, 1;
+    mv.eq g9, g10;                  // searching: phl = 0
+    add g4, g4, g5;                 // &af[f]: A[f-1], A[f], A[f+1]
+#ifdef WDS_TAPS
+    st S(S_PHL), g9;
+    st _wds_tid, 1;
+    jsr _wds_tapgate;
+    nop;
+    nop;
+#endif
+    ldS g6, [g4+2];                 // A[f], the maximum
+    mvS a1, g4;
+    sl g8, g2, 8;
+    bset g8, g8, 31;
+    mv g5, 0x01800040;              // x 8 (exponent + 3), plus 64 units in the last place
+    add g6, g6, g5;
+    sl g7, g2, 1;
+    cmp g6, g2;
+    sr g7, g7, 24;
+    jmp.le push_lp;                 // 8 A[f] < T (1 - 2^-21): 16 s3 < 6 t for sure
+    sr g8, g8, 10;                  // t = f2i(T) (T -> [2^21, 2^22))
+    add g7, 10;                     // base = exp(T) + 10 (lsh -2)
+    jsr _wds_cvtn;                  // CV = e, m, l = f2i(A[f-1], A[f], A[f+1]); g2 = s3
+    mv g6, 3;
+    mv g0, g8;                      // (cvtn keeps g0, g1, g7..g11)
+    mpy g0, 6;                      // 6 t
+    ld g3, S(S_CV + 2);             // m
+    sl g4, g2, 4;                   // 16 s3
+#ifdef WDS_TAPS
+    st S(S_TF), g11;
+#endif
+    sub g4, g4, g0;
+    sub g3, 1;
+    or g4, g4, g3;
+    cmp g4, 0;                      // detection: 16 s3 >= 6 t and m > 0
+    mv g1, g2;                      // s3
+    jmp.lt push_lp;
+    mv g6, 7;                       // (parab: scale shift, clip)
+    mv g5, 128;
+    jsr _wds_parab;                 // g0 = mu; keeps g1, g2, g7
+    sl g2, g9, 1;
+    nop;
+    mvB g5, a8;
+#ifdef WDS_TAPS
+    st S(S_TMU), g0;
+#endif
+    cmp g10, 0;
+    add g4, g2, g5;
+    jmp.eq start_lock;              // searching: lock
+    mvS a1, g4;
+    mv g6, 3;
+    // locked: re-acquire on a much stronger detection at another phase
+    jsr _wds_cvtn;                  // g2 = s3l; keeps g0, g1, g7..g11 (not g2..g6: the
+    sub g9, g11, g9;                // distance lives in g9; round 1 kept it in g4 and lost it)
+    abs g9, g9;
+    mv g5, 20;
+    cmp g9, 10;
+    sub g5, g5, g9;
+    mv.gt g9, g5;                   // circular distance
+#ifdef WDS_TAPS
+    st S(S_TS3L), g2;
+#endif
+    sl g2, g2, 1;
+    sub g2, g1, g2;
+    sub g2, 1;                      // s3 - 2 s3l - 1 >= 0
+    sub g9, 3;                      // dist - 3 >= 0
+    or g4, g9, g2;
+    cmp g4, 0;
+    ld g3, S(S_LEND);
+    jmp.lt push_lp;
+    ld g4, FR(FR_SEQ);
+    mv g5, 1;
+#ifdef WDS_TAPS
+    st _wds_tid, 12;
+    jsr _wds_tapgate;
+    nop;
+    nop;
+#endif
+    cmp g10, 1;
+    mv g6, 4;
+    add.ne g4, g4, g5;              // a frame past its SFD ends as "reacq"
+    sth FR(FR_STATUS), g6;
+    st FR(FR_END), g3;
+    st FR(FR_SEQ), g4;
+// lock start: g11 = f, g1 = s3, g8 = t, g0 = mu
+start_lock:
+    ld g3, S(S_SDUMP);              // (already the next dump: + 320)
+#ifdef WDS_NO_DET
+    sr.s g5, g0, 31;                // -1 if mu < 0
+    sl g0, g0, 24;
+    sr g0, g0, 24;                  // p_frac = mu mod 256
+    add g3, g3, g11;
+    add g3, g3, g5;                 // p_int = s_dump + 320 + f (- 1)
+#else
+    ld g4, DET(DET_SEQ);
+    sr.s g5, g0, 31;                // -1 if mu < 0
+    add g6, g11, g5;                // phase f or f - 1 ...
+    sl g0, g0, 24;
+    cmp g6, 0;
+    sr g0, g0, 24;                  // p_frac = mu mod 256
+    mv g7, 20;
+    add.lt g6, g6, g7;              // ... mod 20
+    add g3, g3, g11;
+    add g3, g3, g5;                 // p_int = s_dump + 320 + f (- 1)
+    add g4, 1;
+    st DET(DET_SEQ), g4;
+    st DET(DET_P0), g3;
+    st DET(DET_S3), g1;
+    st DET(DET_T), g8;
+    sth DET(DET_PHASE), g6;
+    sth DET(DET_PHASE + 1), g0;
+#endif
+    st S(S_PINT), g3;
+    st S(S_PFRAC), g0;
+    st FR(FR_P0), g3;
+    mv g5, 0;
+    mv g6, 1;
+    st S(S_ST), g6;
+    st S(S_W), g5;
+    st S(S_M), g5;
+    st S(S_CNT), g5;
+    st S(S_G), g5;
+    st S(S_DQ), g5;
+    st FR(FR_STATUS), g5;
+    st FR(FR_NOCT), g5;
+    st IOA(IO_PPREV), g5;
+    mv g6, 176;                     // LOCK: give up after WDS_N_SFD = 176 symbols (the SFD sets "unknown")
+    st S(S_NTOT), g6;
+#ifdef WDS_TAPS
+    st _wds_tid, 2;
+    jsr _wds_tapgate;
+    nop;
+    nop;
+#endif
+
+// ---------------------------------------------------------------------------------------------
+// block set-up: quarter, first prompt, symbols, time; then back to the push loop
+bsetup:
+    ld g0, S(S_PFRAC);
+    ld g1, S(S_PINT);
+    ld g2, S(S_NTOT);
+    ld g3, S(S_M);
+    add g0, 32;
+    sr g0, g0, 6;                   // q (0..4)
+    mv g4, g0;
+    sr g4, g4, 2;
+    sl g0, g0, 30;
+    sr g0, g0, 30;
+    sub g2, g2, g3;                 // symbols left
+    mv g5, 16;
+    cmp g2, g5;
+    mpy g0, 20;                     // template offset 20 q
+    mv.hs g2, g5;                   // nb = min(left, 16)
+    add g1, g1, g4;                 // n0
+    mv g6, g2;
+    mpy g6, 20;
+    st S(S_N0), g1;
+    st S(S_NB), g2;
+    st S(S_TOFF), g0;
+    add g6, g6, g1;
+    jmp push_lp;
+    add g6, 1;                      // tb = n0 + 20 nb + 1
+    st S(S_TB), g6;
+
+// ---------------------------------------------------------------------------------------------
+// lock block: E/P/L, block pass (+ CFO start), decisions and bits, loops, frame end
+do_block:                           // (g3 = nb, g4 = n0 loaded in the jump's delay slots; g1 = s_dump, g2 = tb)
+    ld g0, S(S_PH);
+    mv g9, g1;
+    mv g10, g2;
+    mv g1, g4;
+    cmp g0, 0;
+    sub g1, 1;                      // the block's first sample
+    jmp.ne blk_rest;                // the E/P/L pass is done
+    mv g11, blk_epl;
+    mv g0, WDS_C_EPL;               // (blk_rest sets its own g0, g11)
+// wbud: the unit g11 (cost g0 cycles, oldest sample g1; g8 = nw) runs when the budget covers it or when it
+// cannot wait (nw - oldest > RING - CHUNK); otherwise the push returns.  Uses g2, g5..g7.
+wbud:
+    ld g2, _wrt_left;
+    sub g5, g8, g1;                 // nw - oldest
+    mv g6, push_ret;
+    cmp g5, WDS_RING_N - WDS_CHUNK;
+    sub g7, g2, g0;                 // left after the unit
+    cmp g7, 0;
+    mv.gt g6, g11;                  // it cannot wait (lint:ok: the flags of cmp g5, two ops before)
+    mv.ge g6, g11;                  // covered
+    cmp g6, g11;
+    jmp g6;                         // (g6 as the op two before left it)
+    mv.eq g2, g7;                   // charge
+    st _wrt_left, g2;
+blk_epl:
+#ifdef WDS_RING_ADDR
+    ld g1, S(S_TOFF);
+    mv g5, WDS_RING_ADDR;
+#else
+    ld g5, S(S_RING);
+    ld g1, S(S_TOFF);
+#endif
+    mv g0, 0;
+    mvS a0, a8;
+    cmp g3, 16;
+    sub g4, 1;
+    sl g4, g4, 32 - WDS_RING_LOG2;
+    jmp.eq zl_end;                  // lanes >= nb exist only in a frame's last block
+    sr g4, g4, 31 - WDS_RING_LOG2;
+    mv g2, 16;
+zl:                                 // E, L, P lanes = 0
+    sub.ucc g2, 1;
+    stS [a0+IO_L], g0;
+    jmp.ne zl;
+    stS [a0+IO_P], g0;
+    stS [a0]+2, g0;
+zl_end:
+    add g4, g4, g5;
+    mvS a2, g5;
+    mvS a1, g4;
+    mv g0, RING_HW;
+    jsr _wds_epl;
+    mvS a0, a8;
+    mv g2, g3;                      // nsym = nb
+#ifdef WDS_TAPS
+    st _wds_tid, 3;
+    jsr _wds_tapgate;
+    nop;
+    nop;
+#endif
+    mv g0, 1;                       // (g8 = nw, g9 = s_dump, g10 = tb from do_block: wbud, blk_epl and the AU
+    st S(S_PH), g0;                 //  kernel keep g8..g11)
+// the rest of the block.  It waits for the budget unless the next block (320 samples on) would be due
+// before the next push, or a decided dump behind it cannot wait.  In: g9 = s_dump, g10 = tb.
+#ifdef WDS_ONEPASS
+blk_rest:
+    ld g2, S(S_D);
+    mv g1, g10;
+    sub g1, WDS_RING_N - 2 * WDS_CHUNK - 63;    // "cannot wait" from nw - tb > 191
+    mv g6, g1;
+    sl g2, g2, 30;
+    cmp g2, 0;
+    mv g0, WDS_C_REST;
+    mv.eq g6, g9;                   // a decided dump: its first sample counts as well
+    sub g5, g1, g6;
+    cmp g5, 0;
+    mv g11, blk_go;
+    jmp wbud;
+    mv.gt g1, g6;                   // the older of the two
+    nop;
+blk_go:
+    mv g0, 0;
+    st S(S_PH), g0;
+    ld g1, S(S_M);
+    ld g0, S(S_U);
+    ld g10, S(S_NB);
+    mvS a0, a8;
+    mv a9, IOA(IO_OUT);             // a9 = OUT
+    mv g5, 0x7FFF;
+    mv g6, 16;
+    cmp g1, 0;
+    mvS a1, a9;
+    mv.eq g0, g5;                   // the first block (m = 0): u = 1 ...
+    mv.eq g1, g6;                   // ... and full (r2 for the CFO start, which the loops do at its end)
+    jsr _wds_block;                 // full (powers, r2, r4) on update blocks (m & 16: flags bit 1)
+    sr g1, g1, 3;
+    mvB g8, a8;                     // (kept by the kernel)
+    ld g11, S(S_M);
+    sl g2, g10, 1;
+    add g4, g8, g2;
+    ldS g5, [g4+IO_PPREV];          // P of the block's last symbol (IO[33 + nb - 1]) ...
+    ld g3, S(S_ST);
+    mv g7, 4;
+    mv g2, 1;
+    add g6, g8, g7;                 // a0 runs one symbol ahead (the decision loop prefetches)
+    cmp g11, 0;
+    ld g9, S(S_DQ);
+    st IOA(IO_PPREV), g5;           // ... is the next block's reference
+    add.eq g6, g6, g7;              // first block: start at symbol 1 (no reference for 0)
+    sub.eq g10, g10, g2;
+    mvS a0, g6;
+    ld g1, S(S_G);
+    st S(S_DQ0), g9;
+#else
+blk_rest:
+    ld g2, S(S_D);
+    ld g4, S(S_M);
+    mv g1, g10;
+    sub g1, WDS_RING_N - 2 * WDS_CHUNK - 63;    // "cannot wait" from nw - tb > 191
+    mv g6, g1;
+    sl g2, g2, 30;
+    cmp g2, 0;
+    mv g0, WDS_C_REST;
+    mv.eq g6, g9;                   // a decided dump: its first sample counts as well
+    sub g5, g1, g6;
+    cmp g5, 0;
+    cmp g4, 0;
+    mv.gt g1, g6;                   // the older of the two
+    jmp wbud;
+    add.eq g0, WDS_C_FIRST;         // the first block: a second block pass and the CFO start
+    mv g11, blk_go;
+blk_go:
+    mv g0, 0;
+    st S(S_PH), g0;
+    ld g10, S(S_M);
+    mv a9, IOA(IO_OUT);             // a9 = OUT
+    mvS a0, a8;
+    mvS a1, a9;
+    cmp g10, 0;
+    mv g0, 0x7FFF;
+    jmp.ne blk_main;
+    mv g1, 2;
+    ld g10, S(S_NB);
+    jsr _wds_block;                 // first block (m = 0): u = 1, full
+    mv g11, 1;
+    nop;
+    jsr cfo;                        // w = angle(r2) / 2 (w = 0 so far)
+    mv a1, IOA(IO_OUT + 6);
+    nop;
+    st S(S_U), g0;
+#ifdef WDS_TAPS
+    st _wds_tid, 5;
+    jsr _wds_tapgate;
+    nop;
+    nop;
+#endif
+blk_main:                           // (g10 = nb, loaded in the delay slot)
+    ld g1, S(S_M);
+    ld g0, S(S_U);
+    mvS a0, a8;
+    mvS a1, a9;
+    nop;
+    sr g1, g1, 3;
+    jsr _wds_block;                 // full (powers, r2, r4) on update blocks (m & 16: flags bit 1)
+    mvB g8, a8;                     // (kept by the kernel)
+    sl g2, g10, 1;
+#ifdef WDS_TAPS
+    st _wds_tid, 4;
+    jsr _wds_tapgate;
+    nop;
+    nop;
+#endif
+    add g4, g8, g2;
+    ldS g5, [g4+IO_PPREV];          // P of the block's last symbol (IO[33 + nb - 1]) ...
+    ld g3, S(S_ST);
+    mv g7, 4;
+    mv g2, 1;
+    add g6, g8, g7;                 // a0 runs one symbol ahead (the decision loop prefetches)
+    cmp g1, 0;                      // (g1 = m >> 3, kept by the kernel: m is a multiple of 16)
+    ld g9, S(S_DQ);
+    st IOA(IO_PPREV), g5;           // ... is the next block's reference
+    add.eq g6, g6, g7;              // first block: start at symbol 1 (no reference for 0)
+    sub.eq g10, g10, g2;
+    mvS a0, g6;
+    ld g1, S(S_G);
+    st S(S_DQ0), g9;
+#endif
+#ifdef WDS_TAPS
+    mv g6, 0;
+    st S(S_TWQ), g6;
+#endif
+
+// ---- decisions and bits, one segment per pass.  Live: g1 = descrambler history G, g3 = state,
+//      g10 = symbols left, a0 = the du of the symbol AFTER the next one (one ahead).
+// One decision loop for both modulations (dq = 0 DBPSK, 1 DQPSK): Y = Y >> (1 + dq) |
+// (v & MQ) per symbol, v = the quarter's bits at 31 (d1) and 30 (d0; d0 is first in time):
+// |Re| >= |Im|: d0 = d1 = sign Re, else d0 = sign Im, d1 = !sign Im; DBPSK forces the first
+// case (|Re| | ~0) and keeps bit 31 only (MQ), i.e. the sign bit of Re du.
+seg:
+    ld g7, S(S_CNT);
+    ld g6, S(S_DQ);
+    cmp g3, 4;
+    mv g2, g10;
+    sub.eq g2, g2, g2;              // SKIP: the rest of the block is not decided
+    cmp g2, 0;
+    sl g8, g6, 31;                  // DQPSK: d1 = !sign Im
+    jmp.eq bits_done;
+    cmp g3, 2;
+    sr g7, g7, g6;                  // HDR / PSDU: symbols the state still needs
+    mv.lt g7, g2;                   // LOCK: all of them
+    cmp g7, g2;
+    mv g0, 0;
+    mv.lo g2, g7;                   // ns = symbols of this segment
+    sl g11, g6, 30;
+    sub g10, g10, g2;
+    bset g11, g11, 31;              // MQ: bit 31 (DBPSK) or bits 31, 30 (DQPSK)
+    sl g9, g2, g6;                  // n = ns << dq
+    ldS g4, [a0-4];
+    ldS g5, [a0-2];
+    st S(S_CV + 4), g9;             // (n: the loop needs every register)
+    mv g9, g2;                      // symbol counter
+    mv g3, g6;
+    sub g3, 1;                      // DBPSK: ~0 (|Re| never lower), DQPSK: 0
+    mv g2, g6;
+    add g2, 1;                      // bits per symbol
+dl:                                 // software loop: the assembler pairs its ops
+    sl g6, g4, 1;                   // |Re| << 1
+    sl g7, g5, 1;                   // |Im| << 1
+    or g6, g6, g3;
+    cmp g6, g7;
+    sr.s g6, g4, 1;
+    sr.s g7, g5, 1;
+    xor g7, g7, g8;
+    mv.lo g6, g7;
+    ldS g4, [a0]+2;
+    ldS g5, [a0]+2;
+    sub.ucc g9, 1;
+    and g6, g6, g11;
+    jmp.ne dl;
+    sr g0, g0, g2;
+    or g0, g0, g6;
+    ld g6, S(S_CV + 4);
+    ld g2, S(S_CNT);
+    ld g3, S(S_ST);
+// descrambler, word-wise: g0 = Y (n = g6 raw bits at the top, newest at 31), g1 = history G ->
+// g7 = X (n bits, oldest at bit 0; x = y ^ y[-4] ^ y[-7]), g5 = 32 - n, G updated; g2 = S_CNT
+descr:
+#ifdef WDS_TAPS
+    st _wds_tid, 13;
+    jsr _wds_tapgate;
+    nop;
+    nop;
+#endif
+    mv g5, 32;
+    sub g5, g5, g6;
+    sr g4, g0, g5;                  // Y' (oldest bit at 0)
+    sl g7, g4, 4;
+    sr g11, g1, 28;
+    or g7, g7, g11;                 // y[-4]
+    xor g7, g7, g4;
+    sl g11, g4, 7;
+    sr g4, g1, 25;
+    or g11, g11, g4;                // y[-7]
+    xor g7, g7, g11;
+    sl g7, g7, g5;
+    sr g7, g7, g5;                  // X
+    mv g11, g6;
+    sr g4, g1, 1;
+    sub g11, 1;
+    sr g4, g4, g11;
+    or g1, g0, g4;                  // G = the last 32 raw bits (G >> n: n = 32 shifts out all)
+    cmp g3, 1;
+    ld g0, S(S_V);
+    jmp.ne sink;
+    add g2, g2, g6;                 // LOCK: bits decided after this segment
+    mv g11, g6;                     // LOCK: positions left
+
+// ---- LOCK: the SFD in the window of the last 24 descrambled bits, once WDS_PRE_MIN bits are
+//      decided.  g0 = window V (newest at 31), g2 = bits decided after the segment, g7 = X.
+    mv g5, g2;
+    sub g5, 30;                     // a position is eligible if positions left <= cnt - 30
+    cmp g11, g5;
+    sl g4, g7, 31;
+scan:                               // per bit: V = V >> 1 | x << 31, then the window test
+    sr g0, g0, 1;
+    or g0, g0, g4;
+    sr g4, g0, 8;
+    sub.gt g4, g4, g4;              // too early (flags of cmp g11, g5)
+    cmp g4, PATL;
+    cmp g4, PATS;
+    jmp.eq sfd;
+    jmp.eq sfd;
+    sub.ucc g11, 1;                 // (also executed on both sfd paths)
+    sl g4, g7, 30;                  // the next bit (also executed on the second sfd path)
+    jmp.ne scan;
+    cmp g11, g5;
+    sr g7, g7, 1;
+lock_end:
+    jmp bits_done;
+    st S(S_V), g0;
+    st S(S_CNT), g2;
+
+// SFD found: g11 = symbols after it in this segment (re-decided as the header)
+sfd:
+    mvB g5, a0;
+    sl g7, g11, 2;
+    sub g5, g5, g7;
+    mvS a0, g5;                     // rewind to the symbol after the SFD
+    mv g3, 2;                       // (sinit's state HDR: pairs here)
+#ifdef WDS_TAPS
+    ld g6, S(S_M);
+    mvB g5, a0;
+    mvB g7, a8;
+    sub g5, g5, g7;
+    sr g5, g5, 2;
+    sub g5, 2;                      // (a0 is one symbol ahead)
+    add g5, g5, g6;
+    st S(S_TMM), g5;                // symbol of the SFD's last bit
+    ld g5, S(S_TEV);
+    nop;
+    nop;
+    nop;
+    or g5, 1;
+    st S(S_TEV), g5;
+#endif
+    sr g4, g0, 8;
+    mv g6, 0;
+    cmp g4, PATS;
+    mv g7, 1;
+    mv.eq g6, g7;                   // short preamble: the header is DQPSK
+    add g10, g10, g11;
+    sl g1, g1, g11;                 // G as after the SFD's symbol
+    mv g8, g6;
+    mv g5, -1;
+    sth FR(FR_PRE), g6;
+    st S(S_NTOT), g5;               // the frame's length is unknown until the header
+    mv g5, 48;
+    mv g7, CRC16P;
+    mv g4, S(S_HB);
+    mv g6, 0xFFFF;                  // (falls into sinit)
+
+// sink start (HDR or PSDU): g3 = state, g4 = first word's address, g5 = bits, g6 = CRC preset,
+// g7 = CRC polynomial (reflected), g8 = dq; then the next segment
+sinit:
+    mv g2, 0;
+    st S(S_ST), g3;
+    st S(S_P), g4;
+    st S(S_CNT), g5;
+    st S(S_C), g6;
+    st S(S_POLY), g7;
+    st S(S_DQ), g8;
+    jmp seg;
+    st S(S_B), g2;
+    st S(S_V), g2;
+
+// ---- HDR / PSDU: append X (n = g6 bits) to the sink, CRC over them.  g0 = the open word W.
+// -DWDS_PSDU_RING=<bytes> (the station image, kernels/wifi_sta: frames up to 2 KB through a 512-B buffer that the
+// station streams to the host while the frame is decoded): the PSDU buffer is RING bytes; octet n goes to n for
+// n < RING, else to RING / 2 + n % (RING / 2). Without it (the module's own gates) the buffer is linear.
+sink:
+    ld g11, S(S_C);
+    ld g4, S(S_POLY);
+    ld g2, S(S_B);
+    ld g5, S(S_P);
+#ifdef WDS_PSDU_RING
+#ifdef WDS_PSDU_ADDR
+    mv g9, WDS_PSDU_ADDR;
+#else
+    ld g9, S(S_PSDU);               // (g9 is free here: the decision loop's counter, 0)
+#endif
+#endif
+    set.loop g6, 3;
+    xor g11, g11, g7;
+    btst g11, 0; loop_begin;
+    sr g11, g11, 1;
+    xor.ne g11, g11, g4; loop_end;
+    sl g4, g7, g2;
+    or g0, g0, g4;                  // lo = W | X << B
+    mv g4, g2;
+    rsub.z g4, 31;
+    sr g7, g7, 1;
+    sr g7, g7, g4;                  // hi = X >> (32 - B): the bits beyond the word
+    ld g8, S(S_CNT);
+    st S(S_C), g11;
+    add g2, g2, g6;                 // B + n
+    mv g11, g5;
+#ifdef WDS_PSDU_RING
+    add g11, 2;                     // the next word ...
+    sub g9, g11, g9;
+#ifdef WDS_WRAP_ANY
+    cmp g9, WDS_PSDU_RING / 2;      // (the header words in wds_S are never at psdu + RING / 2: link-time assert)
+#else
+    xor g4, g3, 3;                  // (0: PSDU)
+    xor g9, WDS_PSDU_RING / 2;      // (0: the next word is the PSDU buffer's end)
+    or g9, g9, g4;
+    cmp g9, 0;
+#endif
+    mv g4, g11;
+    sub g4, WDS_PSDU_RING / 4;
+    mv.eq g11, g4;                  // ... PSDU: the buffer's end wraps to its second half (octet n >= RING at
+    cmp g2, 32;                     //     RING / 2 + n % (RING / 2): the first half, the MAC header, stays)
+#else
+    cmp g2, 32;
+    add g11, 2;                     // the next word
+#endif
+    mv g4, g5;
+    mv.gt g4, g11;                  // hi goes to the next word only if it holds bits (B + n > 32)
+    stS [g4+0], g7;                 // hi first, ...
+    stS [g5+0], g0;                 // ... lo last (never beyond the sink's last word)
+    sub g8, g8, g6;                 // bits the state still needs
+    mv.ge g0, g7;                   // word complete: the open word is hi, ...
+    mv.ge g5, g11;                  // ... at the next address
+    sl g2, g2, 27;
+    sr g2, g2, 27;
+    st S(S_CNT), g8;
+    cmp g8, 0;
+#ifdef WDS_NO_OCT
+    st S(S_V), g0;
+    jmp.ne bits_done;               // (then the segment took all symbols of the block)
+    st S(S_B), g2;
+    st S(S_P), g5;
+    cmp g3, 2;
+    mv g7, 4;
+    jmp.eq hdr_done;
+    st S(S_ST), g7;                 // PSDU complete: SKIP the rest of the frame (harmless for hdr_done)
+    st S(S_G), g1;                  // (bits_done's first store; harmless for hdr_done: g1 = G is live there)
+#else
+    st S(S_V), g0;
+    ld g4, S(S_NOCT);               // (the PSDU end's; harmless on the other paths)
+    jmp.ne bits_done;               // (then the segment took all symbols of the block)
+    st S(S_B), g2;
+    st S(S_P), g5;
+    cmp g3, 2;
+    mv g7, 4;
+    jmp.eq hdr_done;                // (hdr_done stores its own state and S_OCT is read only after a PSDU end:
+    st S(S_ST), g7;                 //  the two stores are harmless there)
+    st S(S_OCT), g4;                // PSDU complete: SKIP the rest of the frame
+#endif
+
+// ---- end of the block's bits
+bits_done:
+#ifdef WDS_TAPS
+    mvB g5, a0;
+    mvB g6, a8;
+    sub g5, g5, g6;
+    sr g5, g5, 2;
+    sub g5, 1;                      // (a0 is one symbol ahead)
+    st S(S_TNQ), g5;                // symbols of the block consumed
+    st _wds_tid, 7;
+    jsr _wds_tapgate;
+    nop;
+    nop;
+#endif
+    st S(S_G), g1;
+    // ---- loops after every odd block (32 us): timing (E/L discriminator), CFO (angle of r2 / r4)
+    ld g1, S(S_NB);
+    ld g2, S(S_M);
+    ld g0, S(S_PINT);
+    ld g9, S(S_DQ0);
+    ld g5, S(S_DQ);
+    mv g3, g1;
+    mpy g3, 20;
+#ifdef WDS_ONEPASS
+    mv g7, 16;
+    cmp g2, 0;
+    mv g6, g2;
+    mv g11, 2;
+    mv.eq g6, g7;                   // the first block (m = 0) updates as well: the CFO start ...
+    mv g7, 1;
+    or g9, g9, g5;                  // any4: a DQPSK symbol in this block (at most one change)
+    cmp g2, 0;
+#ifdef WDS_ONEPASS_FIX
+    btst g6, 4;
+    mv.eq g11, g7;
+    add g0, g0, g3;
+#else
+    btst g6, 4;                     // m & 16, or m = 0
+    add g0, g0, g3;                 // p_int += 20 nb
+    mv.eq g11, g7;                  // ... with the full angle (shift 1) (the flags of cmp g2, 0)
+#endif
+#else
+    btst g2, 4;                     // m & 16
+    or g9, g9, g5;                  // any4: a DQPSK symbol in this block (at most one change)
+    nop;
+    add g0, g0, g3;                 // p_int += 20 nb
+#endif
+    jmp.eq blk_end;
+    st S(S_PINT), g0;
+    mvS a1, a9;
+    jsr _wds_cvta;                  // CV = E, P, L relative to the largest exponent
+    mv g6, 3;
+    mv g7, 10;
+    jsr _wds_parab;                 // timing step (1/256 sample)
+    mv g6, 5;
+    mv g5, 32;
+    ld g1, S(S_PFRAC);
+    ld g2, S(S_PINT);
+    sl g4, g9, 2;
+    add g4, 6;                      // (pairs with the shift: the mvB below takes a packet of its own)
+    mvB g5, a9;
+    add g1, g1, g0;
+    sr.s g3, g1, 8;
+    sl g1, g1, 24;
+    add g2, g2, g3;
+    sr g1, g1, 24;
+    st S(S_PINT), g2;
+    st S(S_PFRAC), g1;
+#ifdef WDS_TAPS
+    st S(S_TDLT), g0;
+#endif
+    add g4, g4, g5;
+    jsr cfo;                        // w += (angle(any4 ? r4 : r2) / (any4 ? 4 : 2)) / 2
+    mvS a1, g4;
+#ifdef WDS_ONEPASS
+    add g11, g11, g9;
+#else
+    add g11, g9, 2;
+#endif
+    st S(S_U), g0;
+#ifdef WDS_TAPS
+    st _wds_tid, 6;
+    jsr _wds_tapgate;
+    nop;
+    nop;
+#endif
+blk_end:
+    ld g1, S(S_M);
+    ld g2, S(S_NB);
+    ld g3, S(S_ST);
+    ld g4, S(S_NTOT);
+    ld g0, S(S_TB);
+    mv g5, 1;
+    add g1, g1, g2;                 // m += nb
+    mv g6, 0;
+    cmp g3, 4;
+    cmp g1, g4;
+    mv.eq g6, g5;                   // SKIP, ...
+    mv.hs g6, g5;                   // ... or all symbols of the frame (LOCK: 176)
+    st S(S_M), g1;
+    st S(S_LEND), g0;
+    cmp g6, 0;
+#ifdef WDS_NO_OCT
+    ld g2, S(S_NOCT);               // (frame end: a DECODED frame's PSDU is always complete)
+#else
+    ld g2, S(S_OCT);                // (frame end)
+#endif
+    jmp.eq bsetup;
+    ldh g0, FR(FR_STATUS);
+    ld g1, S(S_C);
+// frame end: record, resume the search
+    ld g5, S(S_W);
+    ld g3, S(S_LEND);
+    ld g4, S(S_RESUME);
+    ld g6, FR(FR_NOCT);
+    cmp g1, RESIDUE;
+    mv g7, 0;
+    sth FR(FR_W), g5;
+    mv g5, 1;
+    mv.eq g7, g5;
+    sl g7, g7, 16;
+    or g7, g7, g2;                  // n_octets | fcs_ok << 16
+    mv g5, 0;
+    cmp g0, 3;
+    st FR(FR_END), g3;
+    mv.eq g6, g7;
+    mv.eq g5, g1;
+    st FR(FR_NOCT), g6;
+    st FR(FR_CRC), g5;
+#ifdef WDS_TAPS
+    st _wds_tid, 11;
+    jsr _wds_tapgate;
+    nop;
+    nop;
+#endif
+#ifdef WDS_GATE
+    ld g1, FR(FR_SEQ);
+    cmp g0, 2;
+    mv g5, 1;
+    mv.ne g4, g3;                   // resume at the frame end, CCK: after its length
+    cmp g0, 0;
+    mv g7, 0;
+    add.ne g1, g1, g5;
+    st S(S_GATE), g4;               // the dumps before the resume point are stepped over undecided (do_dump)
+    jmp push_lp;
+    st FR(FR_SEQ), g1;
+    st S(S_ST), g7;
+#else
+    ld g1, FR(FR_SEQ);
+    ld g2, S(S_SDUMP);
+    ld g6, S(S_D);
+    cmp g0, 2;
+    mv g5, 1;
+    mv.ne g4, g3;                   // resume at the frame end, CCK: after its length
+    cmp g0, 0;
+    sub g7, g4, g2;                 // resume - s_dump
+    add.ne g1, g1, g5;
+    mv g4, 0;
+    mv g5, 320;
+    st FR(FR_SEQ), g1;
+    st S(S_ST), g4;
+skp:                                // skip the dumps before the resume point
+    cmp g7, 0;
+    sub g7, g7, g5;
+    jmp.gt skp;
+    add.gt g2, g2, g5;
+    add.gt g6, 1;                   // (an immediate form: it sits alone in its delay slot anyway)
+    jmp push_lp;
+    st S(S_D), g6;
+    st S(S_SDUMP), g2;
+#endif
+
+// header complete (at its last bit): CRC-16 residue, SIGNAL / LENGTH, PSDU set-up or skip.
+// Live: g1 G, g10 symbols left, a0 (the symbol after the header).
+hdr_done:
+    ld g0, S(S_HB);                 // SIGNAL | SERVICE << 8 | LENGTH << 16
+    ld g11, S(S_C);
+    mv g7, 0;                       // valid
+    mv g8, 1;
+    mv g5, 0;                       // plcp_crc_ok
+    sl g2, g0, 24;
+    sr g2, g2, 24;                  // SIGNAL
+    sl g4, g0, 16;
+    cmp g11, RES16;
+    sr g4, g4, 24;                  // SERVICE
+    mv.eq g5, g8;
+    sr g6, g0, 16;                  // LENGTH (us)
+    sth FR(FR_SIGNAL), g2;
+    sth FR(FR_SIGNAL + 1), g4;
+    sth FR(FR_LENGTH), g6;
+    sth FR(FR_LENGTH + 1), g5;
+    mpy g0, g6, g2;                 // octets = LENGTH * rate / 8 (rate = SIGNAL / 10 Mbit/s)
+    mv g9, 0;                       // 2 Mbit/s (DQPSK PSDU)
+    cmp g2, 10;
+    cmp g2, 20;
+    add.eq g7, g7, g8;
+    mv.eq g9, g8;
+    cmp g2, 55;
+    cmp g2, 110;
+    add.eq g7, g7, g8;
+    add.eq g7, g7, g8;
+    div.z g0, 80;
+    ld g11, S(S_NB);
+    ld g3, S(S_M);
+    or g7, g7, g9;
+    sr g4, g4, 7;                   // length extension bit
+    sub g11, g11, g10;              // j + 1 (j: symbol of the header's last bit in the block)
+    cmp g2, 110;
+    cmp g7, 0;
+    sub.eq g0, g0, g4;              // 11 Mbit/s: minus the extension bit
+    sub.eq g0, g0, g0;              // unknown SIGNAL: 0 octets
+#ifdef WDS_PMAX_C
+    mv g4, WDS_PMAX_C;
+#else
+    ld g4, S(S_PMAX);
+#endif
+    add g6, g6, g11;                // j + 1 + LENGTH
+    add g3, g3, g6;                 // n_tot = m + j + 1 + LENGTH
+    st S(S_NTOT), g3;
+#ifdef WDS_TAPS
+    st S(S_TN), g0;
+#endif
+    sub g4, g4, g0;
+    mv g3, g0;
+    sub g3, 1;
+    or g4, g4, g3;
+    sr g4, g4, 31;                  // n == 0 or n > max
+    cmp g2, 55;
+    mv g3, 0;
+    mpy g6, 20;
+    mv.hs g3, g8;                   // CCK
+    xor g5, 1;
+    and g5, g5, g3;
+    or g4, g4, g5;                  // bad: implausible, or CCK with a bad CRC
+    mv g5, 3;
+    sub g5, g5, g3;                 // DECODED or CCK ...
+    cmp g4, 0;
+    ld g7, S(S_N0);
+    mv.ne g5, g8;                   // ... or HDR_BAD
+    sub.ne g0, g0, g0;
+    sth FR(FR_STATUS), g5;
+    st FR(FR_NOCT), g0;
+    st S(S_NOCT), g0;
+    add g6, g6, g7;
+    add g6, 1;                      // CCK resume = n0 + 20 (j + 1 + LENGTH) + 1
+    st S(S_RESUME), g6;
+#ifdef WDS_TAPS
+    ld g4, S(S_TEV);
+    nop;
+    nop;
+    nop;
+    or g4, 2;
+    st S(S_TEV), g4;
+#endif
+    cmp g5, 3;
+    mv g3, 4;
+    jmp.ne seg;                     // not decoded: SKIP
+    st S(S_ST), g3;
+#ifdef WDS_PSDU_ADDR
+    mv g4, WDS_PSDU_ADDR;
+#else
+    ld g4, S(S_PSDU);
+#endif
+    // PSDU: sink = the caller's buffer, 8 n bits, CRC-32; 2 Mbit/s: DQPSK
+    mv g8, g9;
+    mv g3, 3;
+    sl g5, g0, 3;
+    jmp sinit;
+    mv g7, CRC32P;
+    mv g6, -1;
+
+// ---------------------------------------------------------------------------------------------
+// f2i (python f2i): word -> mantissa24 << lsh >> (emax - e), sign applied, 0 for zero; here
+// base = emax + 8 - lsh and v = (mantissa << 8) >> (base - e).
+// _wds_cvta: a1 = src, g6 = n (>= 1), g7 = 8 - lsh -> g7 = base (largest exponent), falls into
+// _wds_cvtn: a1 = src, g6 = n, g7 = base -> CV[0..n-1] = values, g2 = their sum.
+// Both use g2..g6, a1, a2 only.
+_wds_cvta:
+    mvB g2, a1;
+    ldS g4, [g2]+2;
+    mv g3, g6;
+    mv g5, 0;
+cal:
+    sub g3, 1;
+    sl g4, g4, 1;
+    sr g4, g4, 24;
+    cmp g4, g5;
+    cmp g3, 0;
+    mv.gt g5, g4;
+    jmp.ne cal;
+    ldS g4, [g2]+2;                 // (next value: used 3 ops later)
+    nop;
+    add g7, g7, g5;
+_wds_cvtn:
+    ldS g3, [a1]+2;
+    mv g2, 0;                       // (pairs with the load: the entry is a packet boundary)
+    mv a2, S(S_CV);
+    nop;
+    sl g4, g3, 1;
+cvl:
+    sl g5, g3, 8;
+    cmp g4, 0;
+    sr g4, g4, 24;                  // e
+    bset g5, g5, 31;                // mantissa, hidden bit at 31
+    mv.eq g5, g4;                   // zero
+    sub g4, g7, g4;
+    sr g5, g5, g4;
+    cmp g4, 31;
+    sr.s g4, g3, 31;
+    ldS g3, [a1]+2;
+    sub.gt g5, g5, g5;              // shifts >= 32 give 0
+    xor g5, g5, g4;
+    sub.ucc g6, 1;
+    sub g5, g5, g4;                 // sign
+    stS [a2]+2, g5;
+    jmp.ne cvl;
+    add g2, g2, g5;
+    sl g4, g3, 1;                   // (the next value's first op)
+    rts;
+    nop;
+    nop;
+
+// parabolic offset (python parabolic_q): CV = E, P, L; g6 = scale shift, g5 = clip ->
+// g0 = clip(2^sh (L - E) / (2P - E - L)) toward zero; den <= 0: +-clip (0 if E == L).
+// Uses g0, g3..g6 only.
+_wds_parab:
+    ld g4, S(S_CV + 2);
+    ld g3, S(S_CV + 0);
+    ld g0, S(S_CV + 4);
+    nop;
+    add g4, g4, g4;
+    sub g4, g4, g3;
+    sub g4, g4, g0;                 // den
+    sub g0, g0, g3;                 // num
+    abs g3, g0;
+    sl g3, g3, g6;
+    cmp g4, 0;
+    sr.s g6, g0, 31;
+    mv g0, 1;
+    mv.le g4, g0;                   // den <= 0: q = |num| << sh >= clip, or 0
+    div g3, g3, g4;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+    cmp g3, g5;
+    nop;
+    mv.gt g3, g5;   rts;
+    xor g3, g3, g6;
+    sub g0, g3, g6;
+
+// CFO update: a1 = r (F32 complex: r2 or r4), g11 = shift -> a = angle(r) (python r_angle: f2i
+// with lsh 4, CORDIC; 0 for r = 0), w = wrap16(w + a >> g11), u = exp(-j w) (SM16 complex)
+// in g0 (the caller stores it).  Uses g0..g9, a1, a2, a4.
+cfo:
+    jsr _wds_cvta;                  // CV = x, y; g2 = x + y, g5 = y
+    mv g6, 2;
+    mv g7, 4;
+    sub g0, g2, g5;                 // x
+    mv g1, g5;                      // y
+    jsr _wcordic_angle;
+    or g8, g0, g1;                  // (the delay slots run before the callee)
+    ld g9, S(S_W);
+    cmp g8, 0;
+    mv g1, 0;
+    mv.eq g0, g8;                   // r = 0: angle 0
+#ifdef WDS_TAPS
+    st S(S_TA), g0;
+#endif
+    sr.s g0, g0, g11;
+    add g0, g0, g9;
+    mvh.s g0, g0;
+    jmp _wcordic_phasor_sm16;       // tail call: u (g0) back to the caller, which stores S_U
+    st S(S_W), g0;
+    sub g0, g1, g0;
+
+#ifdef WDS_TAPS
+// ---------------------------------------------------------------------------------------------
+// tap gate (gate builds only): saves g0..g11, a0..a11 to wds_tsave[], calls the C hook
+// wds_taphook() (tests/wds_taphook.c; tap id in wds_tid), restores everything.
+    .global _wds_tapgate
+_wds_tapgate:
+    st _wds_tsave+0, g0;
+    st _wds_tsave+2, g1;
+    st _wds_tsave+4, g2;
+    st _wds_tsave+6, g3;
+    st _wds_tsave+8, g4;
+    st _wds_tsave+10, g5;
+    st _wds_tsave+12, g6;
+    st _wds_tsave+14, g7;
+    st _wds_tsave+16, g8;
+    st _wds_tsave+18, g9;
+    st _wds_tsave+20, g10;
+    st _wds_tsave+22, g11;
+    mvB g0, a0;
+    st _wds_tsave+24, g0;
+    mvB g0, a1;
+    st _wds_tsave+26, g0;
+    mvB g0, a2;
+    st _wds_tsave+28, g0;
+    mvB g0, a3;
+    st _wds_tsave+30, g0;
+    mvB g0, a8;
+    st _wds_tsave+32, g0;
+    mvB g0, a9;
+    st _wds_tsave+34, g0;
+    jsr _wds_taphook;
+    nop;
+    nop;
+    ld g0, _wds_tsave+24;
+    ld g1, _wds_tsave+26;
+    ld g2, _wds_tsave+28;
+    ld g3, _wds_tsave+30;
+    ld g4, _wds_tsave+32;
+    ld g5, _wds_tsave+34;
+    nop;
+    nop;
+    mvS a0, g0;
+    mvS a1, g1;
+    mvS a2, g2;
+    mvS a3, g3;
+    mvS a8, g4;
+    mvS a9, g5;
+    ld g0, _wds_tsave+0;
+    ld g1, _wds_tsave+2;
+    ld g2, _wds_tsave+4;
+    ld g3, _wds_tsave+6;
+    ld g4, _wds_tsave+8;
+    ld g5, _wds_tsave+10;
+    ld g6, _wds_tsave+12;
+    ld g7, _wds_tsave+14;
+    ld g8, _wds_tsave+16;
+    ld g9, _wds_tsave+18;
+    ld g10, _wds_tsave+20;
+    ld g11, _wds_tsave+22;
+    nop;
+    nop;
+    rts;
+    nop;
+    nop;
+#endif
+    .size _wds_push_p, . - _wds_push_p

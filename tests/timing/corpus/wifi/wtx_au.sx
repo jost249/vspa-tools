@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// wifi_tx -- own AU primitives in hand assembly (VSPA2, AU = 16).
+// Bit-exact Python twins: python/wtx_fxp.py; ISS characterisation: tests/prims.
+//
+// Conventions (as in kernels/wifi_fe/src/wfe_au.sx): a DMEM line is 64 halfwords (32 SM16
+// complex words); address registers count halfwords; ld.laddr / st.laddr post-increments
+// count lines.  Pointer arguments arrive in a0..a3, integer arguments in g0.., return via
+// rts with two delay slots.  ld -> ld.<mode>: 3 packets; rd -> rmad: 2; rmad -> wr: 4;
+// wr -> st: 3.
+//
+// The mapper kernels are derived from the vendor qamModBpsk/qamModQpsk/qamMod16
+// (vspa_common/vspa-lib/qam/asm/qam.sx): same ld.qam table set-up, but the write-back
+// precision is half_fixed (SM16, the IFFT input format) instead of half float, and the
+// scale is a caller-supplied F32 instead of the unit-power normalisation.
+
+#include "vspa.h"
+
+    .section .text
+
+// ---------------------------------------------------------------------------------------
+// void wtx_map(const uint32_t *bits, uint32_t *out, uint32_t nb, uint32_t gbits)
+//   a0 = bits (vector aligned), a1 = out (line aligned), g0 = N_BPSC nb (1, 2, 4 or 6),
+//   g1 = F32 bit pattern of the scale g.  Uses g0, g1, g2, g5, g6 and a0, a1, a2, a5 (g3, g4,
+//   g7 survive: wtx.sx relies on it).
+// out line l, word w (2 lines, 32 words each) = SM16 complex trunc_hfx(g * qam(bits of symbol
+// 32l+w)), symbol s takes nb bits starting at bit nb*s of the bit stream (LSB first in each
+// halfword).  ld.qam values: see tests/prims (twin: wtx_fxp.qam_values).
+// One entry for all four N_BPSC (it replaced wtx_map1/2/4/6, 2026-11-23): LD_RF_CONTROL = nb,
+// then TB_REAL_0 / TB_IMAG_0 from WTX_MAPTB (wifi_tx.c) -- not for nb = 6, whose mode write
+// loads the 64-QAM tables itself; S0 is S0i1r1i1r1 on the complex element (g, h) at rS0 for all
+// four: h = g gives every lane g (what S0hword gave), h = 0 (BPSK) scales the Im lanes by 0.
+// The two lines are interleaved: line 2 starts 4 packets after line 1, with the distances of the
+// old one-line loop (ld -> ld.qam 4, ld.qam -> rd 2, rd -> rmad 2, rmad -> wr 5, wr -> st 4);
+// line 2's ld.qam shares line 1's rmad packet (2 after line 1's rd), its wr line 1's st packet (the
+// vendor's qamMod loops overlap the same way: ld.qam 1 packet after rd, st 1 packet after wr).  The LD_RF writes are >= 6
+// packets before the first ld.qam and set.prec >= 9 before the first rd (as in the vendor's
+// qamModQpsk; set.prec latency: kernels/wifi_dsss/doc/wifi_dsss.md, silicon section).
+// NB (assembler): set.creg is a scalar op: another scalar op on its source line is dropped
+// without a message (seen with ld and mvS).
+// ---------------------------------------------------------------------------------------
+    .global _wtx_map
+    .type _wtx_map, @function
+_wtx_map:
+    sl  g6, g0, 1;                  // 2 nb: halfwords per line, and the table offset
+    cmp g0, 6;                      // (for the jmp.eq below: no flag-setting op in between)
+                                                            clr.VRA;
+    mv  a2, _WTX_MAPTB - 2;
+    ld  g2, [a2+g6];                // TB_REAL_0 of this nb
+    set.creg 255, 0;
+    add a2, 8;
+    mvS a5, g6;
+    ld  g5, [a2+g6];                // TB_IMAG_0
+                                                            setB.VRAptr rV, 128;
+    mvip 0x40, g0;                    // LD_RF_CONTROL = nb
+    jmp.eq wm_go;                   // 64-QAM: the mode write has loaded its tables
+                                                            set.prec single, half_fixed, half_fixed, single, half_fixed;
+    or  g6, g1, g1;
+    mvip 0x41, g2;
+    mvip 0x42, g5;
+wm_go:
+#if defined(WTX_HT) && WTX_HT
+    mv  g2, a3;                     // (the caller's BPSK imaginary scale)
+#endif
+    cmp g0, 1;
+    ld [a0]+a5;                                             setB.VRAptr rS0, 128;
+#if defined(WTX_HT) && WTX_HT
+    mv.eq g6, g2;                   // h: BPSK the caller's a3 (0; the HT-SIG's QBPSK: g_bpsk with g = 0), else g
+#else
+    sub.eq g6, g6, g6;              // h: BPSK 0, else g
+#endif
+    fill.w [rV], g6;
+    mv.w [rV], g1;                  // the complex scale (g, h) at rV = rS0
+    ld [a0]+a5;         ld.qam R0;                          set.Smode S0i1r1i1r1, S1straight, S2zeros;
+    fnop;
+                        rd S0; rd S1; rd S2;
+                                                            setB.VRAptr rV, 192;    // wr -> R3
+                        ld.qam R0;         rmad;
+                                                            setB.VRAptr rSt, 3;     // st.laddr <- R3
+                        rd S1; rd S2;
+    fnop;
+                                           rmad;
+                                           wr.straight;
+    fnop;
+    fnop;
+    fnop;
+    st.laddr [a1]+1;                       wr.straight;
+    fnop;
+    rts;
+    fnop;
+    st.laddr [a1]+1;
+    .size _wtx_map, . - _wtx_map
+
+// ---------------------------------------------------------------------------------------
+// void wtx_dmap(const uint32_t *bits, uint32_t *out, const uint32_t *amp, uint32_t nlines)
+//   a0 = bits, a1 = out, a2 = amp (nlines lines, SM16 per halfword lane), g0 = nlines.
+// QPSK ld.qam (2 bits per lane: b0 -> sign of the real halfword, b1 -> sign of the
+// imaginary one, 1 -> +), then lane-wise real multiply with the amp line:
+// out = trunc_hfx(amp * qam).  Used for DSSS: amp = the Barker symbol template / sqrt 2 in
+// both halves, so a lane code is one of the 4 phases pi/4 + q pi/2 (DBPSK and DQPSK alike).
+// ---------------------------------------------------------------------------------------
+// A hardware loop of one line per pass (18 packets); the pointer and mode settings sit in its idle
+// packets (they are the same every pass), the LD_RF writes >= 6 packets before the first ld.qam.
+    .global _wtx_dmap
+    .type _wtx_dmap, @function
+_wtx_dmap:
+    clr.VRA;
+    set.creg 255, 0;
+    mvip 0x40, 2;
+    mvip 0x41, 0xffffff22;
+    mvip 0x42, 0xffffff0a;
+    set.loop g0, 18;
+                                                            set.prec half_fixed, half_fixed, half_fixed, single, half_fixed;
+    ld [a0]+4;                                              setB.VRAptr rS0, 256;   loop_begin;
+    ld.laddr [a2]+1;                                        setB.VRAptr rSt, 3;
+                                                            setB.VRAptr rV, 192;
+                        ld.qam R0;                          set.Smode S0straight, S1straight, S2zeros;
+                        ld.normal R4;
+    fnop;
+                        rd S0; rd S1; rd S2;
+    fnop;
+                                           rmad;
+    fnop;
+    fnop;
+    fnop;
+    fnop;
+                                           wr.straight;
+    fnop;
+    fnop;
+    fnop;
+    st.laddr [a1]+1;                                                                loop_end;
+    rts;
+    fnop;
+    fnop;
+    .size _wtx_dmap, . - _wtx_dmap
+
+// ---------------------------------------------------------------------------------------
+// void wtx_scatter(uint32_t *ib, const uint32_t *t)
+//   a0 = ib (128-halfword aligned), a1 = t (2 lines: a 64-point DIF output, bit-reversed).
+// ib[m] = t[br6((m - 16) mod 64)] for m < 64 (a cyclic-prefixed OFDM symbol in natural
+// order: t' = [x[48..64), x[0..48)] with x[n] = t[br6(n)]), then ib[64..96) = ib[0..32)
+// (the last 16 samples of the 80-sample symbol plus 16 slack words; ib[80] = x[0]).
+// Element i of t is stored at counter c = i ^ 2 (bit 1 of i clear) or i ^ 3 (set) with
+// bit-reversed addressing (set.br a0,1 = 64 points): br6(c) = (br6(i) + 16) mod 64.
+// ISS finding (tests/prims): a st.w.br uses the pointer value of the PREVIOUS st.w.br (the
+// first one after set.br uses the value latched by set.br), so the post-increments here
+// run one element ahead of the data: pointer = c_{i+1} at the store of element i.
+// ---------------------------------------------------------------------------------------
+// void wtx_scatter_slot(uint32_t *ib, const uint32_t *t, uint32_t slot): the slot engine's entry, one body
+// for both rotations: slot (g0) == 2 (the first L-LTF slot) is wtx_scatter32, any other wtx_scatter.  The two
+// C entries below set g0 and jump here (the image does not link them).
+    .global _wtx_scatter_slot
+    .type _wtx_scatter_slot, @function
+_wtx_scatter_slot:
+    ld.laddr [a1]+1;                                        clr.VRA;
+    ld.laddr [a1]+1;                                        set.rot R0R1r2;
+    mv a2, a0;
+                        ld.normal R0;                       set.VRAptr rSt, 0;
+    cmp g0, 2;          ld.normal R1;
+    add a0, 2;                              // (both: wtx_scatter adds 4 in all, wtx_scatter32 2)
+    jmp.eq sc32;
+    mv a4, 2;
+    fnop;
+    add a0, 2;
+    mv a5, 4;
+    mv a6, 12;
+    set.br a0,1;
+    add a0, 2;
+    set.loop 16, 4;
+    fnop;
+    st.w.br [a0]-a5;    ror;                                loop_begin;
+    st.w.br [a0]-a4;    ror;
+    st.w.br [a0]+a6;    ror;
+    st.w.br [a0]+a4;    ror;                                loop_end;
+    fnop;
+wtx_scatter_tail:                       // ib[64..96) = ib[0..32)
+    fnop;
+    fnop;
+    ld.laddr [a2]+2;
+    fnop;
+    fnop;
+                        ld.normal R2;                       set.VRAptr rSt, 2;
+    rts;
+    st.laddr [a2]+0;
+    set.br a0,0;
+// the 32 rotation (see wtx_scatter32 below)
+sc32:
+    mv a6, 6;
+    set.br a0,1;
+    add a0, -2;
+    set.loop 32, 2;
+    fnop;
+    st.w.br [a0]+a6;    ror;                                loop_begin;
+    st.w.br [a0]-a4;    ror;                                loop_end;
+    jmp wtx_scatter_tail;
+    fnop;
+    fnop;
+    .size _wtx_scatter_slot, . - _wtx_scatter_slot
+
+    .global _wtx_scatter
+    .type _wtx_scatter, @function
+_wtx_scatter:
+    jmp _wtx_scatter_slot;
+    mv g0, 0;
+    nop;
+    .size _wtx_scatter, . - _wtx_scatter
+
+// ---------------------------------------------------------------------------------------
+// void wtx_histfix(uint32_t *hist, const uint32_t *ib)
+//   a0 = hist (1 line, the X4_interp_tap64_filter history buffer), a1 = ib (the 80-sample
+//   input block that was just interpolated, line aligned).
+// X4_interp_tap64_filter reads its 15 history samples from hist[17..32) and, on return,
+// stores the LAST ALIGNED INPUT LINE there (ib[64..96) for n = 80), which is right only when
+// n is a multiple of 32 (tests/prims).  This sets hist[17..32) = ib[65..80), the true last 15
+// samples: one line load, then 15 single-word vector stores with a one-element rotate.
+// ---------------------------------------------------------------------------------------
+    .global _wtx_histfix
+    .type _wtx_histfix, @function
+_wtx_histfix:
+    add a1, 128;                                            clr.VRA;
+    ld.laddr [a1]+0;                                        set.rot R0R1r2;
+    add a0, 34;
+    mv a4, 2;
+                        ld.normal R0;                       set.VRAptr rSt, 0;
+    set.loop 15, 1;
+                        ror;
+    st.w [a0]+a4;       ror;                                loop_begin; loop_end;
+    rts;
+    fnop;
+    fnop;
+    .size _wtx_histfix, . - _wtx_histfix
+
+// ---------------------------------------------------------------------------------------
+// void wtx_fill3(uint32_t *ib, const uint32_t *line)
+//   a0 = ib (line aligned), a1 = one line (32 words).  ib[0..96) = line, line, line
+//   (the L-STF slots: the table holds two 16-sample periods).
+// ---------------------------------------------------------------------------------------
+    .global _wtx_fill3
+    .type _wtx_fill3, @function
+_wtx_fill3:
+    ld.laddr [a1]+0;                                        clr.VRA;
+    fnop;
+    fnop;
+                        ld.normal R2;                       set.VRAptr rSt, 2;
+    fnop;
+    st.laddr [a0]+1;    rts;
+    st.laddr [a0]+1;
+    st.laddr [a0]+1;
+    .size _wtx_fill3, . - _wtx_fill3
+
+// ---------------------------------------------------------------------------------------
+// void wtx_scatter32(uint32_t *ib, const uint32_t *t)
+//   as wtx_scatter but rotated by 32 instead of 16: ib[m] = t[br6((m - 32) mod 64)], then
+//   ib[64..96) = ib[0..32) (the first L-LTF slot: GI2 + 48 samples).  (n + 32) mod 64 = n ^ 32,
+//   so element i goes to counter c = i ^ br6(32) = i ^ 1; pointer one element ahead (see
+//   wtx_scatter): increments +3, -1 (words) alternating after the first.
+// ---------------------------------------------------------------------------------------
+    .global _wtx_scatter32
+    .type _wtx_scatter32, @function
+_wtx_scatter32:
+    jmp _wtx_scatter_slot;
+    mv g0, 2;
+    nop;
+    .size _wtx_scatter32, . - _wtx_scatter32
+
+// ---------------------------------------------------------------------------------------
+// void wtx_x4(void *out, const void *in, uint32_t n, uint32_t *hist, const float *taps, uint32_t dc)
+//   a0 = out, a1 = in, g0 = n, a2 = history line, a3 = taps, g1 = dc (one SM16 complex word,
+//   low half I, high half Q: the format of wtx_ib and of the DAC buffer before the DMA's SM16 ->
+//   two's complement).  The vendor X4_interp_tap64_filter (vspa_common/vspa-lib/resample_ddc_interp,
+//   VSPA2 variant, NXP, BSD-3-Clause) with one change: the first multiply of every output sample
+//   adds dc (S2 = S2i1r1i1r1 on the element at R2[0] instead of S2zeros), so each 80 MSps output is
+//   sat_hfx(dc + filter), i.e. exactly dc where the filter output is 0.  dc = 0 gives the vendor
+//   kernel's samples.  The LO-leak null of docs/SILICON_TX.md (2026-11-23).  Same packets as the
+//   vendor's (the three additions sit in free op slots; set.prec moved 8 packets before the first rd,
+//   so S2's conversion cannot use a previous kernel's precision).
+// ---------------------------------------------------------------------------------------
+    .global _wtx_x4
+    .type _wtx_x4, @function
+_wtx_x4:
+	add a2, 64-15*2;   //a2 point to first sample of history data
+	add a1, (32-15)*2;  //a1 point to 17th samples
+	clr.VRA;
+	ld.laddr [a3]+1;														set.prec single,half_fixed,half_fixed,single,half_fixed;	// (moved up, wtx)
+	ld.laddr [a3]+1;														setB.VRAptr rV, 2*64;	// (wtx: the DC element)
+	ld.laddr [a3]+1;														set.creg 23, 3;  //order_g = 2^3 = 8;  for S0group2nr to duplicate each group of 8 filter taps.
+	ld.laddr [a3]+1;	ld.normal R4;		mv.w [rV], g1;	// (wtx: R2[0] = tx_dc, S2 reads it once)
+	ld [a2]+0;			ld.normal R5;										set.VRAincr	rS0, 4*4; 	//8 floating coeffs
+	ld [a1]-32;	ld.normal R6;										set.creg 24, 1;  //order_i = 2^1 = 2;  for S1interp2nc to repeat each sample 4 times.
+						ld.normal R7;										set.VRArange1 rS0, 4*64, 8*64-4*4;
+						ld.h2l R0;											setB.VRAptr rS2, 2*64;	// (wtx; set.prec moved up)
+						ld.l2h R0;  										set.VRAptr rS0,4*64;	set.rot R0r2;	//R0 holds 8 history + 24 input samples
+											rd S0;rd S1;rd S2;	ror;		set.smode S0group2nr,S1interp2nc,S2i1r1i1r1;	set.VRAptr rst,2;
+											rd S0;rd S1;	ror;			set.VRAptr rV, 2*64;
+											rd S0;rd S1;	ror;	rmad;	sr g0,g0,4;	//set.VRArange1 rSt, 2, 3;
+											rd S0;rd S1;	ror;	rmac;	//sub g0,1;	//set.VRAincr rSt, 1;
+											rd S0;rd S1;	ror;	rmac;	set.loop g0, 16*2;
+											rd S0;rd S1;	ror;	rmac;	
+											rd S0;rd S1;	ror;	rmac;	
+											rd S0;rd S1;	ror;	rmac;	loop_begin;	//set.creg 19, 1;  //write 2 lines
+						mv R1,R0;			rd S0;rd S1;	ror;	rmac;	//	
+											rd S0;rd S1;	ror;	rmac;
+											rd S0;rd S1;	ror;	rmac;
+											rd S0;rd S1;	ror;	rmac;
+											rd S0;rd S1;	ror;	rmac;   //load for next round from its history to R1L
+											rd S0;rd S1;	ror;	rmac;   //load the following samples to fill the whole R1
+						mv R0, R1;			rd S0;rd S1;	ror;	rmac;	//move R1 to R0 which will be used for next round immediately
+											rd S0;rd S1;			rmac;
+											rd S0;rd S1;	ror;	rmac;
+											rd S0;rd S1;	ror;	rmac;	
+											rd S0;rd S1;	ror;	rmad;
+											rd S0;rd S1;	ror;	rmac;
+											rd S0;rd S1;	ror;	rmac;	
+											rd S0;rd S1;	ror;	rmac;	wr.straight;	
+											rd S0;rd S1;	ror;	rmac;				st.laddr [a0]+1;	
+											rd S0;rd S1;	ror;	rmac;	//	//st.laddr [a0]+1;	
+	ld.laddr [a1]+1;						rd S0;rd S1;	ror;	rmac;	
+											rd S0;rd S1;	ror;	rmac;
+	ld [a1]-32;						rd S0;rd S1;	ror;	rmac;
+						ld.h2l  R1;			rd S0;rd S1;	ror;	rmac;
+						ld.normal R3;		rd S0;rd S1;	ror;	rmac;	//R3 is for history
+						ld.l2h  R1;			rd S0;rd S1;	ror;	rmac;
+						mv R0, R1;			rd S0;rd S1;	ror;	rmac;
+											rd S0;rd S1;			rmac;
+											rd S0;rd S1;	ror;	rmac;
+											rd S0;rd S1;	ror;	rmac;
+											rd S0;rd S1;	ror;	rmad;
+											rd S0;rd S1;	ror;	rmac;
+											rd S0;rd S1;	ror;	rmac;
+											rd S0;rd S1;	ror;	rmac;	wr.straight;	
+											rd S0;rd S1;	ror;	rmac;				st.laddr [a0]+1;	loop_end;
+						rts;															set.VRAptr rst,3;
+																						st [a2]+0;             //store the last line of input to history
+						nop;
+
+    .size _wtx_x4, . - _wtx_x4

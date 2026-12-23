@@ -1,0 +1,116 @@
+// Rule tests for F1-fecu-command (docs/RULES.md): FECU commands from constant stores. The LDPC decode of rate 1/2, 648 bits.
+    .section .text
+    .global _good
+_good:
+    mv g0, 0x1002;
+    mvip 0xc0, g0, -1;      // CONFIG
+    mv g0, 0x02880144;
+    mvip 0xc1, g0, -1;      // SIZES: 648 coded, 324 data bits
+    mv g0, 0x00140000;
+    mvip 0xc5, g0, -1;      // LDPC_CONFIG
+    mv g0, 0;
+    mvip 0xc6, g0, -1;      // LDPC_SIZES
+    mv g0, 0x09;
+    mvip 0xc9, g0, -1;      // BYPASS
+    mv g0, 648;
+    mvip 0xcb, g0, -1;      // READ_COUNT
+    mvip 0xcc, g5, -1;      // the addresses are not known
+    mvip 0xcd, g6, -1;
+    mv g0, 0x54;
+    mvip 0xd6, g0, -1;
+    // the same command without queue_output: the FECU computes and writes nothing
+    mv g0, 0x50;
+    mvip 0xd6, g0, -1;      // expect F1-fecu-command
+    // the interleaver left on
+    mv g1, 0x08;
+    mvip 0xc9, g1, -1;
+    mv g0, 0x54;
+    mvip 0xd6, g0, -1;      // expect F1-fecu-command
+    // a masked write turns it off again
+    mv g1, 0x01;
+    mvip 0xc9, g1, 0x01;
+    mvip 0xd6, g0, -1;
+    // too few soft bits announced: the chip waits for ever
+    mv g1, 640;
+    mvip 0xcb, g1, -1;
+    mvip 0xd6, g0, -1;      // expect F1-fecu-command
+    // a count from memory is not judged
+    ld g1, [a0]+2;
+    nop;
+    nop;
+    nop;
+    mvip 0xcb, g1, -1;
+    mvip 0xd6, g0, -1;
+    rts;
+    nop;
+    nop;
+    // encodes: the pattern of the rate 2/3 has length 4, not 3
+    .global _encode
+_encode:
+    mv g0, 0x11001;
+    mvip 0xc0, g0, -1;
+    mv g0, 0x012000c0;
+    mvip 0xc1, g0, -1;
+    mv g0, 0;
+    mvip 0xc2, g0, -1;
+    mv g0, 7;
+    mvip 0xc3, g0, -1;
+    mv g0, 4;
+    mvip 0xc4, g0, -1;
+    mv g0, 0x09;
+    mvip 0xc9, g0, -1;
+    mv g0, 192;
+    mvip 0xcb, g0, -1;
+    mv g0, 0x50;
+    mvip 0xd6, g0, -1;
+    mv g1, 3;
+    mvip 0xc4, g1, -1;
+    mvip 0xd6, g0, -1;      // expect F1-fecu-command
+    // an unknown index: nothing is known afterwards
+    mvip [g7], g1, -1;
+    mvip 0xd6, g0, -1;
+    // the first command of a function whose CONFIG comes from elsewhere is not judged
+    rts;
+    nop;
+    nop;
+    // decodes of the convolutional code, 192 bits: rate 1/2, then rate 2/3, which nobody has seen on a chip
+    .global _viterbi
+_viterbi:
+    mv g0, 0x11000;
+    mvip 0xc0, g0, -1;
+    mv g0, 0x018000c0;
+    mvip 0xc1, g0, -1;
+    mv g0, 0;
+    mvip 0xc2, g0, -1;
+    mv g0, 3;
+    mvip 0xc3, g0, -1;
+    mv g0, 2;
+    mvip 0xc4, g0, -1;
+    mv g0, 0x09;
+    mvip 0xc9, g0, -1;
+    mv g0, 384;
+    mvip 0xcb, g0, -1;
+    mv g0, 0x54;
+    mvip 0xd6, g0, -1;
+    mv g1, 0x012000c0;
+    mvip 0xc1, g1, -1;
+    mv g1, 7;
+    mvip 0xc3, g1, -1;
+    mv g1, 4;
+    mvip 0xc4, g1, -1;
+    mv g1, 288;
+    mvip 0xcb, g1, -1;
+    mvip 0xd6, g0, -1;      // expect F1-fecu-command:warning
+    // rate 1/2 again, from start state 32: the ISS takes 0
+    mv g1, 0x018000c0;
+    mvip 0xc1, g1, -1;
+    mv g1, 3;
+    mvip 0xc3, g1, -1;
+    mv g1, 0x00200002;
+    mvip 0xc4, g1, -1;
+    mv g1, 384;
+    mvip 0xcb, g1, -1;
+    mvip 0xd6, g0, -1;      // expect F1-fecu-command:warning
+    rts;
+    nop;
+    nop;

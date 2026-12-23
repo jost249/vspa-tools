@@ -1,0 +1,19 @@
+// Rule tests for T17-vptr-twice and T17-vincr-twice (docs/RULES.md): two set.VRAptr of one port in a bundle trap
+// (🧪 ISS 2026-12-22, tests/machine/vspa/ptr2.sx).
+    .section .text
+    .global _t
+_t:
+    clr.VRA;
+    set.VRAptr rV, 64; set.VRAptr rV, 128;      // expect T17-vptr-twice
+    setA.VRAptr rS0, 64; setB.VRAptr rS0, 64;   // expect T17-vptr-twice
+    set.VRAptr rV, 64; set.VRAptr rS0, 128;
+    set.VRAincr rV, 64; set.VRAincr rV, 128;    // expect T17-vincr-twice:warning
+    set.VRAincr rV, 64; set.VRAincr rV, 64;
+    set.VRAincr rV, 64; set.VRAincr rS0, 128;
+    set.VRAptr rV, 64; set.VRAincr rV, 128;
+    mv.VRAptr rV, g1; set.VRAptr rV, 64;
+    set.VRAptr rV, 64;
+    set.VRAptr rV, 128;
+    rts;
+    nop;
+    nop;

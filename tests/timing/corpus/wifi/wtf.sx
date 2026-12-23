@@ -1,0 +1,577 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// =============================================================================
+// wtf.sx -- the production TX bit stage of the 802.11 station in hand assembly (VSPA2 scalar
+// code): include/wtf.h. C reference: src/wtf_ref.c (-DWTF_C=1). Twin: python/wtf_model.py.
+// Layouts and constants: include/wtf_layout.h; the table: python/gen_wtf_tab.py.
+//
+// OFDM DATA field. The FECU does scrambler, BCC, puncturing and interleaver, one command per
+// OFDM symbol (docs/FECU_TX.md). Recipe of this file, proven on silicon (tests/probes.py batches
+// x1..x3): NUM_PAD = N_PAD is written once per stream, before its first command; CTRL = FIRST on
+// the first command, 0x20 on the one before the last, LAST on the last (0x20 and the early
+// NUM_PAD are needed when the tail starts in the symbol before the last one: 9 Mbit/s, LENGTH =
+// 2 mod 9); SRC = next unread half-word | keep << 24, READ_COUNT = the new half-words. The bit
+// cursor X = 16 x half-word address + 15 + data bits issued so far gives all three: next unread
+// half-word = X >> 4, keep bits behind the command = ~X' & 15, new half-words = (X' >> 4) -
+// (X >> 4), X' = X + N_DBPS.
+// Commands are pipelined: wtf_symbol issues the command of the next symbol into the other output
+// buffer before it copies its own. It never waits: a busy FECU makes it return -1.
+// Output format: CARRIER vectors (include/wtf_layout.h; since 2026-11-23, docs/PRAM_ENDGAME.md #4): the FECU's
+// interleaved bits in carrier order, as they are; wifi_tx maps them in that order and places the carriers on
+// their FFT bins on the IPPU (no glue, no pilot polarity here any more).
+// L-SIG: no FECU. The code is linear, so the carrier vector is the XOR of 16 table rows.
+//
+// Conventions (kernels/wifi_dsss/doc/wifi_dsss.md, toolchain section): a load or mpy result is
+// used 4 ops later at the earliest, a div result 8; a predicated op or conditional jump reads
+// the flags as left by the op two before it; jmp / jsr / rts have two delay slots that always
+// execute. Two short ops share one 8-byte packet, so the op order below is chosen for pairs.
+// C ABI: pointers a0, a1, integers g0..g3, result g0; g0..g7 and a0..a3 are used and not saved
+// (g8.., a12.. are the callee-saved ones).
+// =============================================================================
+#include "wtf_layout.h"
+
+#ifndef WTF_SUPPLIER_PAD
+#define WTF_SUPPLIER_PAD 0          // 1: the supplier of the PSDU zero-pads the buffer (72 B less): include/wtf.h
+#endif
+#ifndef WTF_ABORT_THROWAWAY
+#define WTF_ABORT_THROWAWAY 1       // wtf_abort: one throw-away command behind the reset (0: reset only, 56 B less)
+#endif
+#ifndef WSTA_M4TX
+#define WSTA_M4TX 0
+#endif
+#ifndef WTF_M4PAR
+#define WTF_M4PAR WSTA_M4TX         // 1 (make M4TX=1, docs/PH3.md; owner decision 1): the frame's parameter block is the M4's
+#endif
+#ifndef WTF_M4HEAD
+#define WTF_M4HEAD 0
+#endif
+#ifndef WTF_HTTX
+#define WTF_HTTX 0                  // 1 (make STA_HTTX=1, docs/HT_TX.md; needs WTF_M4PAR): the M4's blocks also describe HT-mixed
+#endif                              // frames: FECU_CONFIG's channel type from the rate word (bit 8), N_DBPS from SIZES (260 at
+                                    // MCS7), the puncturing period from the seed word (bits 28..24: 2 / 4 / 6 / 10), the mask 0x267
+#define S(k)    _wtf_s + 2 * (k)
+
+    .section .text
+
+// ---------------------------------------------------------------------------------------------
+// int wtf_frame_begin(uint32_t *psdu /* a0 */, uint32_t *head /* a1 */, uint32_t len /* g0 */,
+//                     uint32_t rate /* g1 */, uint32_t seed /* g2 */)
+    .global _wtf_frame_begin
+    .type _wtf_frame_begin, @function
+_wtf_frame_begin:
+#if WTF_M4HEAD
+// M4HEAD draft (linked only, NOT simulated): a4 = the frame's block, prepared by the module's M4: words 0..5 the head
+// image wifi_tx plays (w0 = version | N_BPSC << 16 | nslots, gain words w1..w3, the L-SIG carrier vector), 6 the rate
+// word (wtf_layout.h; HT: the MCS row), 7 SIZES, 8 N_PAD | N_SYM << 16, 9 the scrambler seed.
+    ld  g2, [a4+18];                // seed
+    ld  g4, [a4+12];                // rate word
+    ld  g6, [a4+14];                // SIZES
+    ld  g1, [a4+16];                // N_PAD | N_SYM << 16
+    mvip WTF_R_BYPASS, 0;
+    mvip WTF_R_SCCFG, g2, 0x17F;
+    ld  g3, [a4+0];                 // w0
+    mv  g5, 0;
+    st  [a0-2], g5;                 // SERVICE (the DSSS PLCP shares this word of the stage block)
+    mv  g5, a0;
+    sl  g5, g5, 4;
+    sub g5, 1;                      // cursor of SERVICE: 16 (psdu - 1) + 15
+    st  S(WTF_S_X), g5;
+    mvip WTF_R_CONFIG, g4, WTF_CFG_MASK;
+    sr  g7, g4, 24;                 // N_DBPS
+    st  S(WTF_S_ND), g7;
+    sr  g2, g4, 13;
+    sr  g0, g4, 18;
+    mvip WTF_R_BCCCFG, g2, 0x7;
+    mvip WTF_R_PUNC, g0, 0x3F;
+    mvip WTF_R_SIZES, g6, -1;
+    mvip WTF_R_NUM_PAD, g1, 0xFFFF;
+    sr  g2, g1, 16;                 // N_SYM
+    st  S(WTF_S_TOGO), g2;
+    sr  g6, g3, 15;
+    and g6, 14;                     // 2 N_BPSC
+    st  S(WTF_S_NW), g6;
+    mv  g6, _wtf_fo;
+    st  S(WTF_S_BUF), g6;
+    sl  g0, g3, 16;
+    sr  g0, g0, 16;                 // nslots
+    mv  g3, WTF_CTRL_FIRST;
+    mv  g4, g5;                     // S_X
+    mv  g5, g7;                     // S_ND
+#elif WTF_M4PAR
+// M4PAR (docs/PH3.md): a2 = the frame's parameter block, prepared by the module's M4 (own frame:
+// in the TX command; ACK / CTS: per variant in the stage block): word 0 the rate word (wtf_layout.h; HT: the MCS row),
+// 1 SIZES, 2 N_PAD | N_SYM << 16, 3 the descriptor w0 (version | N_BPSC << 16 | nslots), 4..5 the L-SIG carrier
+// vector, 6 the scrambler seed. No table, no divide, no L-SIG loop here.
+    ld  g2, [a2+12];                // seed
+    ld  g4, [a2+0];                 // rate word
+    ld  g6, [a2+2];                 // SIZES
+    ld  g1, [a2+4];                 // N_PAD | N_SYM << 16
+    mvip WTF_R_BYPASS, 0;
+    mvip WTF_R_SCCFG, g2, 0x17F;
+    ld  g3, [a2+6];                 // w0
+    ld  g0, [a2+8];                 // L-SIG carrier vector
+    ld  g7, [a2+10];
+    mv  g5, 0;
+    st  [a0-2], g5;                 // SERVICE (the DSSS PLCP shares this word of the stage block)
+    mv  g5, a0;
+    sl  g5, g5, 4;
+    sub g5, 1;                      // cursor of SERVICE: 16 (psdu - 1) + 15
+    st  S(WTF_S_X), g5;
+#if WTF_HTTX
+    mvip WTF_R_CONFIG, g4, WTF_CFG_MASK | 0x100;    // (+ channel type bit 8: 1 = the HT-20 interleaver)
+    st  [a1+8], g0;
+    st  [a1+10], g7;
+    sl  g7, g6, 16;
+    sr  g7, g7, 16;                 // N_DBPS: SIZES' low half
+    st  S(WTF_S_ND), g7;
+    sr  g2, g2, 24;                 // the puncturing period (seed word bits 28..24)
+    mvip WTF_R_BCCCFG, g2, 0x1F;
+    mvip WTF_R_PUNC, 0x267;         // one mask for every rate: its low 2 / 4 / 6 / 10 bits are 1/2, 2/3, 3/4, 5/6
+    mvip WTF_R_SIZES, g6, -1;
+#else
+    mvip WTF_R_CONFIG, g4, WTF_CFG_MASK;
+    st  [a1+8], g0;
+    st  [a1+10], g7;
+    sr  g7, g4, 24;                 // N_DBPS
+    st  S(WTF_S_ND), g7;
+    sr  g2, g4, 13;
+    sr  g0, g4, 18;
+    mvip WTF_R_BCCCFG, g2, 0x7;
+    mvip WTF_R_PUNC, g0, 0x3F;
+    mvip WTF_R_SIZES, g6, -1;
+#endif
+    mvip WTF_R_NUM_PAD, g1, 0xFFFF;
+    sr  g2, g1, 16;                 // N_SYM
+    st  S(WTF_S_TOGO), g2;
+    sr  g6, g3, 15;
+    and g6, 14;                     // 2 N_BPSC
+    st  S(WTF_S_NW), g6;
+    mv  g6, _wtf_fo;
+    st  S(WTF_S_BUF), g6;
+    st  [a1+0], g3;
+    sl  g0, g3, 16;
+    sr  g0, g0, 16;                 // nslots
+    mv  g3, WTF_CTRL_FIRST;
+    mv  g4, g5;                     // S_X
+    mv  g5, g7;                     // S_ND
+#else
+    mvip WTF_R_SCCFG, g2, 0x17F;
+    mvip WTF_R_BYPASS, 0;
+#if WTF_SUPPLIER_PAD
+    // SERVICE = 0. The tail and pad bits (the FECU reads them) are the supplier's: the PSDU buffer is zero from
+    // the first bit behind the last octet to WTF_TAILROOM_WORDS - 1 words behind that word
+    mv  g5, 0;
+    st  [a0-2], g5;                 // SERVICE
+    sl  g2, g0, 4;
+    mv  g3, _wtf_tab + 2 * WTF_TAB_RATE;
+#else
+    // tail and pad bits = 0 (the FECU reads them), SERVICE = 0
+    sl  g6, g0, 30;
+    sr  g6, g6, 27;                 // 8 (len & 3)
+    sr  g7, g0, 2;
+    sl  g7, g7, 1;
+    mv  a2, a0;
+    ld.u g2, [a2+g7];               // the word holding the first bit behind the PSDU
+    mv  g3, 1;
+    sl  g3, g3, g6;
+    sub g3, 1;                      // mask of its PSDU bits
+    mv  g5, 0;
+    st  [a0-2], g5;                 // SERVICE
+    and g2, g2, g3;
+    st  [a2]+2, g2;
+    sl  g2, g0, 4;
+    set.loop WTF_TAILROOM_WORDS - 1, 1;
+    mv  g3, _wtf_tab + 2 * WTF_TAB_RATE;
+    st  [a2]+2, g5;                 loop_begin; loop_end;
+#endif
+    // L-SIG carrier vector = XOR of the rows of the set bits of RATE | LENGTH << 4
+    mv  a3, g3;                     // the rate words
+    add g3, 2 * (WTF_TAB_LSIG - WTF_TAB_RATE);
+    mv  a2, g3;                     // the L-SIG rows
+    or  g2, g2, g1;
+    mv  g6, 0;
+    mv  g7, 0;
+    ld  g4, [a2]+2;
+    ld  g5, [a2]+2;
+ls_lp:
+    btst g2, 0;
+    sr  g2, g2, 1;
+    xor.ne g6, g6, g4;
+    xor.ne g7, g7, g5;
+    cmp g2, 0;
+    sl  g3, g1, 29;                 // (for the rate word below)
+    jmp.ne ls_lp;
+    ld  g4, [a2]+2;
+    ld  g5, [a2]+2;
+    st  [a1+8], g6;
+    st  [a1+10], g7;
+    // DATA stream: FECU registers and state
+    sr  g3, g3, 28;                 // 2 (RATE & 7)
+    ld  g4, [a3+g3];                // the rate word
+    mv  g5, a0;
+    sl  g5, g5, 4;
+    sub g5, 1;                      // cursor of SERVICE: 16 (psdu - 1) + 15
+    st  S(WTF_S_X), g5;
+    sl  g0, g0, 3;
+    add g0, 22;                     // SERVICE + PSDU + tail bits
+    mvip WTF_R_CONFIG, g4, WTF_CFG_MASK;
+    sr  g7, g4, 24;                 // N_DBPS
+    st  S(WTF_S_ND), g7;
+    add g2, g0, g7;
+    sub g2, 1;
+    div g2, g2, g7;                 // N_SYM
+    sl  g3, g4, 28;
+    sr  g3, g3, 29;                 // N_BPSC
+    mv  g6, g3;
+    mpy g6, 48;                     // N_CBPS
+    sr  g5, g4, 13;                 // puncture mask length ..
+    sr  g1, g4, 18;                 // puncture mask ..
+    mvip WTF_R_BCCCFG, g5, 0x7;
+    mvip WTF_R_PUNC, g1, 0x3F;
+    sl  g6, g6, 16;
+    or  g6, g6, g7;
+    mvip WTF_R_SIZES, g6;
+    mpy g6, g2, g7;                 // bits of N_SYM symbols
+    sl  g1, g3, 1;
+    st  S(WTF_S_NW), g1;
+    st  S(WTF_S_TOGO), g2;
+    mv  g5, _wtf_fo;
+    sub g6, g6, g0;                 // N_PAD
+    st  S(WTF_S_BUF), g5;
+    mvip WTF_R_NUM_PAD, g6;
+    mv  g0, g2;
+    add g0, 5;                      // nslots
+    sl  g3, g3, 16;
+    or  g3, g3, g0;
+    bset g3, g3, 24;                // descriptor version 1
+    st  [a1+0], g3;
+    mv  g3, WTF_CTRL_FIRST;
+    ld  g4, S(WTF_S_X);
+    mv  g5, g7;
+#endif
+// ---- issue2: the FECU command of the next symbol, into the other output buffer.
+//   g2 = commands still to issue, this one included; g3 = WTF_CTRL_FIRST or 0; g4 = S_X and
+//   g5 = S_ND, loaded at least two ops ago. Returns g6 = the output buffer. Clobbers g3..g7.
+issue2:
+    ld  g6, S(WTF_S_BUF);
+    cmp g2, 3;
+    mv  g7, 0x80;
+    sr  g7, g7, g2;
+    or.lo g3, g3, g7;               // LAST on the last command, 0x20 on the one before it
+    add g5, g5, g4;                 // the cursor behind this symbol
+    st  S(WTF_S_X), g5;
+    xor g6, WTF_FO_ALT;
+    sr  g4, g4, 4;                  // next unread half-word
+    sr  g7, g5, 4;
+    sub g7, g7, g4;
+    sl  g7, g7, 4;                  // READ_COUNT: the new half-words
+    not g5, g5;
+    sl  g5, g5, 28;
+    sr  g5, g5, 4;                  // keep bits << 24
+    or  g4, g4, g5;
+    mvip WTF_R_SRC, g4;
+    mvip WTF_R_DST, g6;
+    st  S(WTF_S_BUF), g6;           rts;
+    mvip WTF_R_RDCNT, g7;
+    mvip WTF_R_CTRL, g3;
+    .size _wtf_frame_begin, . - _wtf_frame_begin
+
+// ---------------------------------------------------------------------------------------------
+// int wtf_abort(void); _wtf_abort_p: the same entered with g0 = 0 (the station image: `mv g0, 0` in the call's slot,
+// or g0 = 0 already). The C entry _wtf_abort jumps to it with that op in a slot (a jump, not a fall-through: the
+// linker drops every function nobody references by name, so _wtf_abort_p must be referenced). Both keep g1, a0, a1.
+    .global _wtf_abort
+    .type _wtf_abort, @function
+_wtf_abort:
+    jmp _wtf_abort_p;
+    mv  g0, 0;
+    nop;
+    .size _wtf_abort, . - _wtf_abort
+    .global _wtf_abort_p
+    .type _wtf_abort_p, @function
+_wtf_abort_p:
+    mvip WTF_R_CONFIG, WTF_CFG_SWRST;       // reset: command FIFO, stream state and ALL FECU registers
+#if WTF_ABORT_THROWAWAY
+    mv  g4, _wtf_fo;
+    st  S(WTF_S_TOGO), g0;                  // the frame is closed (g0 = 0)
+    st  S(WTF_S_BUF), g4;
+    sl  g4, g4, 4;
+    add g4, 16 * 18 + 15;                   // cursor of 24 input bits (any) behind the first output buffer
+    mv  g5, 24;
+    mv  g2, 1;
+    mv  g3, WTF_CTRL_FIRST;                 // one command, FIRST | LAST
+    mvip WTF_R_CONFIG, 0;                   // reset released (this write takes no other bit)
+    mvip WTF_R_CONFIG, WTF_CFG_ENC;
+    mvip WTF_R_SIZES, (48 << 16) | 24;      // BPSK 1/2: PUNC, BCC_CONFIG, NUM_PAD are at their defaults
+    jmp issue2;                             // the throw-away command, scrambler and interleaver bypassed
+    mvip WTF_R_BYPASS, WTF_BYP_SC_INT;
+    nop;
+#else
+    st  S(WTF_S_TOGO), g0;          rts;    // the frame is closed (g0 = 0: the return value too)
+    mvip WTF_R_CONFIG, 0;                   // reset released: FECU idle, registers at their defaults
+    nop;
+#endif
+    .size _wtf_abort_p, . - _wtf_abort_p
+
+// ---------------------------------------------------------------------------------------------
+// int wtf_symbol_p(const uint32_t **out /* a0 */): wtf_symbol without the copy (the station image's entry, PRAM round
+// 2026-11-26): on 1, *out = the FECU output buffer of this symbol (2 N_BPSC words, carrier order, VCPU DMEM, inside
+// one DMEM line: wifi_tx maps it in place). It stays valid until the next wtf_symbol_p / wtf_symbol call (that call
+// issues the command of the symbol after the next one into it). 0 / -1: nothing written, as wtf_symbol.
+    .global _wtf_symbol_p
+    .type _wtf_symbol_p, @function
+_wtf_symbol_p:
+    mvip g7, WTF_R_STATUS, WTF_M_BUSY;
+    ld  g2, S(WTF_S_TOGO);
+    ld  g6, S(WTF_S_BUF);
+    ld  g1, S(WTF_S_NW);            // 2 N_BPSC: the words of one carrier vector (wtf_symbol's copy count)
+    mv  g0, 1;
+    sub g0, g0, g7;                 // 1, or -1 while the FECU is busy
+    cmp g2, 0;
+    mv  a1, g6;                     // the FECU output of this symbol
+    sub.eq g0, g0, g0;              // the frame is finished: 0
+    cmp g0, 1;
+    mv  g3, 0;
+    sub.eq g2, g2, g0;              // going on: one carrier vector less to deliver
+    st  S(WTF_S_TOGO), g2;
+    jmp.ne ws_ret;                  // 0 or -1: nothing done
+    cmp g2, 0;
+    ld  g4, S(WTF_S_X);             // (issue2's; harmless on the exit)
+    jsr.ne issue2;                  // the next symbol's command (keeps g0, g1, a0, a1); falls through into ws_ret
+    st  [a0+0], g6;                 // *out = this symbol's buffer (the slot runs before issue2 changes S_BUF)
+    ld  g5, S(WTF_S_ND);
+    .size _wtf_symbol_p, . - _wtf_symbol_p
+// ws_ret is its own function: wtf_symbol_p and wtf_dsss_word return through it, and the linker drops every function
+// nobody references by its symbol -- in a DSSS-only build (no wtf_symbol_p caller) a jump to a label inside a dropped
+// function would be resolved to whatever lands there (found 2026-11-23 in the STA_PHY=b station image).
+    .type ws_ret, @function
+ws_ret:
+    rts;
+    nop;
+    nop;
+    .size ws_ret, . - ws_ret
+
+// ---------------------------------------------------------------------------------------------
+// int wtf_symbol(uint32_t *out /* a0 */): the C API (include/wtf.h): wtf_symbol_p, then the copy into out. Not
+// linked by the station image (it calls wtf_symbol_p).
+    .global _wtf_symbol
+    .type _wtf_symbol, @function
+_wtf_symbol:
+    jsr _wtf_symbol_p;              // (a0 = out: it takes the pointer first, the copy overwrites it)
+    nop;
+    nop;
+    cmp g0, 1;
+    nop;
+    jmp.ne ws_ret;
+    nop;
+    nop;
+// the FECU output (carrier order, kernels/wifi_tx doc 2.1b) -> out, 2 N_BPSC words as they are (a1 = the buffer,
+// g1 = 2 N_BPSC: wtf_symbol_p and issue2 keep them)
+    set.loop g1, 5;
+    nop;
+    ld  g3, [a1]+2;                 loop_begin;
+    nop;
+    nop;
+    nop;
+    st  [a0]+2, g3;                 loop_end;
+    rts;
+    nop;
+    nop;
+    .size _wtf_symbol, . - _wtf_symbol
+
+#if WTF_DSSS
+// =============================================================================
+// DSSS 1 / 2 Mbit/s. No FECU: the ISS does not model its 802.11b scrambler mode and the eight
+// register writes of one command cost more code than the scrambler below (4 ops per bit).
+// The PPDU bits SYNC | SFD | SIGNAL SERVICE LENGTH CRC | PSDU are one bit string in the PSDU
+// buffer: wtf_dsss_begin writes the PLCP part into the six words in front of the PSDU (the
+// short preamble starts 72 bits into them). State: D = bit address of the next bit minus the
+// bit address where DQPSK starts (S_X), that address (S_ND), the scrambler register (S_PIL, bit
+// 0 = the last scrambled bit), the phase + 2 (S_NW), the code words still to deliver (S_BUF).
+// =============================================================================
+// int wtf_dsss_begin(uint32_t *psdu /* a0 */, uint32_t *head /* a1 */, uint32_t len /* g0 */,
+//                    uint32_t rate /* g1 */, uint32_t flags /* g2 */)
+    .global _wtf_dsss_begin
+    .type _wtf_dsss_begin, @function
+_wtf_dsss_begin:
+#if WTF_M4HEAD
+// M4HEAD draft: a4 = the block: word 0 w0 (1 << 24 | nslots; wifi_tx reads it there), 1 D of the first bit, 2 the
+// DQPSK start relative to 16 psdu, 3 the scrambler seed, 4 code words, 5 the PLCP word LENGTH | CRC << 16
+    ld  g4, [a4+0];
+    ld  g1, [a4+2];
+    ld  g2, [a4+4];
+    ld  g3, [a4+6];
+    ld  g6, [a4+8];
+    ld  g7, [a4+10];
+    mv  g5, a0;
+    sl  g5, g5, 4;
+    add g2, g2, g5;
+    st  S(WTF_S_X), g1;
+    st  S(WTF_S_ND), g2;
+    st  S(WTF_S_PIL), g3;
+    st  S(WTF_S_BUF), g6;
+    mv  g5, 2;
+    st  S(WTF_S_NW), g5;            // phase 0
+    sl  g0, g4, 16;
+    st  [a0-2], g7;         rts;
+    sr  g0, g0, 16;                 // nslots
+    nop;
+#elif WTF_M4PAR
+// M4PAR draft (linked only, NOT simulated): the PLCP words in front of the PSDU (SYNC, SFD | SIGNAL, LENGTH | CRC-16)
+// are the M4's (they come with the PSDU; the stage block holds the ACK's); a2 = the parameter block: word 0 D of the
+// first bit, 1 the DQPSK start relative to 16 psdu, 2 the scrambler seed, 3 code words, 4 w0 (1 << 24 | nslots),
+// 5 the PLCP word LENGTH | CRC << 16 (it shares the stage block's SERVICE word with the OFDM response).
+    ld  g1, [a2+0];
+    ld  g2, [a2+2];
+    ld  g3, [a2+4];
+    ld  g6, [a2+6];
+    ld  g4, [a2+8];
+    ld  g7, [a2+10];
+    mv  g5, a0;
+    sl  g5, g5, 4;
+    add g2, g2, g5;
+    st  S(WTF_S_X), g1;
+    st  S(WTF_S_ND), g2;
+    st  S(WTF_S_PIL), g3;
+    st  S(WTF_S_BUF), g6;
+    mv  g5, 2;
+    st  S(WTF_S_NW), g5;            // phase 0
+    st  [a0-2], g7;
+    sl  g0, g4, 16;
+    st  [a1+0], g4;         rts;
+    sr  g0, g0, 16;                 // nslots
+    nop;
+#else
+    sl  g3, g0, 3;                  // 8 len
+    mv  g4, g1;
+    sub g4, 1;
+    sr  g3, g3, g4;                 // LENGTH: microseconds = symbols of the PSDU
+    mv  g5, g1;
+    mpy g5, 10;                     // SIGNAL: rate in 100 kbit/s
+    sl  g2, g2, 31;
+    sr  g2, g2, 31;
+    sub g2, 1;                      // long preamble: all ones, short: 0
+    sl  g6, g3, 16;
+    or  g6, g6, g5;                 // SIGNAL | SERVICE (0) << 8 | LENGTH << 16
+    mv  g7, g6;
+    xor g7, 0xFFFF;                 // CRC-16 CCITT, bit-reflected: preset ones
+    mv  g4, 0x8408;
+    set.loop 32, 3;
+    st  [a0-12], g2;                // SYNC: ones (long), zeros (short; its first 72 bits are not sent)
+    btst g7, 0;                     loop_begin;
+    sr  g7, g7, 1;
+    xor.ne g7, g7, g4;              loop_end;
+    st  [a0-10], g2;
+    st  [a0-8], g2;
+    st  [a0-6], g2;
+    not g7, g7;
+    sl  g7, g7, 16;
+    or  g7, g7, g3;
+    st  [a0-2], g7;                 // LENGTH | CRC << 16
+    mv  g7, 0xF66F;
+    and g7, g7, g2;
+    xor g7, 0x05CF;                 // SFD: F3A0 (long), 05CF (short)
+    sl  g5, g5, 16;
+    or  g7, g7, g5;
+    st  [a0-4], g7;                 // SFD | SIGNAL << 16
+    mv  g7, 0x77;
+    and g7, g7, g2;
+    xor g7, 0x6C;                   // scrambler seed: 1B (long), 6C (short)
+    st  S(WTF_S_PIL), g7;
+    mv  g7, 2;
+    st  S(WTF_S_NW), g7;            // phase 0
+    mv  g7, 96;
+    and g6, g7, g2;
+    add g6, g6, g7;
+    add g3, g3, g6;                 // symbols: 192 (long) or 96 (short) + LENGTH
+    mv  g7, 120;
+    and g6, g7, g2;
+    add g6, 72;                     // bits before the first DQPSK bit at 2 Mbit/s: 192 (long), 72 (short)
+    mv  g5, a0;
+    sl  g5, g5, 4;                  // bit address of the PSDU
+    mv  g7, 48;
+    bclr g7, g7, g2;                // short: the header is DQPSK already
+    sub g5, g5, g7;
+    cmp g1, 1;
+    mv  g7, 1;
+    sl  g7, g7, 30;
+    add.eq g6, g6, g7;              // 1 Mbit/s: DQPSK never starts
+    add.eq g5, g5, g7;              // (the first bit stays where it is: its address = S_ND + D)
+    rsub g6, 0;                     // D of the first bit
+    mv  g0, g3;
+    add g3, 15;
+    sr  g3, g3, 4;
+    st  S(WTF_S_BUF), g3;           // code words
+    sr  g0, g0, 2;                  // nslots
+    bset g3, g0, 24;                // descriptor version 1, N_BPSC 0
+    st  S(WTF_S_ND), g5;    rts;
+    st  [a1+0], g3;
+    st  S(WTF_S_X), g6;
+#endif
+    .size _wtf_dsss_begin, . - _wtf_dsss_begin
+
+// int wtf_dsss_word(uint32_t *out /* a0 */): the next 16 phase codes
+    .global _wtf_dsss_word
+    .type _wtf_dsss_word, @function
+_wtf_dsss_word:
+    ld  g0, S(WTF_S_BUF);
+    ld  g1, S(WTF_S_X);
+    ld  g2, S(WTF_S_ND);
+    ld  g3, S(WTF_S_PIL);
+    ld  g4, S(WTF_S_NW);
+    mv  g5, 0;
+    cmp g0, 0;
+    bset g5, g5, 31;                // sentinel: leaves bit 1 with the 16th symbol
+    jmp.eq ws_ret;                  // the frame is finished: 0
+    add g2, g2, g1;                 // bit address of the next bit
+    sr  g6, g2, 5;
+    sl  g6, g6, 1;
+    mv  a1, g6;
+    ld  g6, [a1]+2;
+    ld  g7, [a1+0];
+    sub g0, 1;
+    st  S(WTF_S_BUF), g0;
+    not g0, g2;
+    sr  g6, g6, g2;
+    sl  g7, g7, 1;
+    sl  g7, g7, g0;
+    or  g6, g6, g7;                 // the next 32 PPDU bits
+    mv  g2, 0x48;
+    sl  g7, g6, 31;
+    and g0, g3, g2;
+ds_bit:
+    or  g0, g0, g7;                 // bit ^ y4 ^ y7
+    lfsr g3, g0;                    // the scrambled bit into bit 0 of the register
+    sr  g6, g6, 1;
+    not g0, g1;
+    sl  g7, g0, 31;
+    and g0, g0, g7;                 // sign: D >= 0 and even: that was the first bit of a DQPSK symbol
+    cmp g0, 0;
+    add g1, 1;
+    jmp.mi ds_bit;                  // take the second one
+    sl  g7, g6, 31;
+    and g0, g3, g2;
+    sl  g7, g3, 30;
+    sr  g7, g7, 30;                 // DQPSK: the two bits b0 b1
+    sr  g0, g7, 1;
+    cmp g1, 1;
+    xor g7, g7, g0;                 // 00 -> 0, 01 -> 1, 11 -> 2, 10 -> 3 quarter turns
+    add.lt g7, g3, g3;              // DBPSK (D <= 0): 2 b
+    add g4, g4, g7;
+    sl  g7, g4, 30;
+    sr  g0, g7, 31;
+    sl  g0, g0, 30;
+    xor g7, g7, g0;                 // lane code = gray(phase + 2) at bits 31..30
+    btst g5, 1;
+    sr  g5, g5, 2;
+    or  g5, g5, g7;
+    jmp.eq ds_bit;                  // next symbol
+    sl  g7, g6, 31;
+    and g0, g3, g2;
+    st  S(WTF_S_X), g1;
+    st  S(WTF_S_PIL), g3;
+    mv  g0, 1;              rts;
+    st  S(WTF_S_NW), g4;
+    st  [a0+0], g5;
+    .size _wtf_dsss_word, . - _wtf_dsss_word
+#endif
+

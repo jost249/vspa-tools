@@ -1,0 +1,30 @@
+// VRA readers of the ISA quick reference (03a Table 15) that no preprocessed corpus kernel
+// reaches: `mv.w` / `mv.h gX, [rS0]`, `fill.q [rV]` (a VRA writer, NXP's `__fill_q_rV_*`), the `st.high` / `st.low` spellings (immediate or register
+// index, immediate or register post-step), and `xtrm` into an a register, a g register or both.
+// Learned from like the corpus (encoding/corpus.py EXTRA); not run anywhere.
+    .section .text
+    .global _vra_forms
+    .type _vra_forms, @function
+_vra_forms:
+    mv.w g0, [rS0];
+    mv.h g1, [rS0];
+    st.high [a0]+2, g1;
+    st.high [a0]+2, 3;
+    st.high [a0]+a1, g2;
+    st.high [a0]-a1, 4;
+    st.high [a0]+a1, 3;
+    st.high [a0]-a1, g2;
+    st.low [a0]+2, g1;
+    st.low [a0]+2, 3;
+    st.low [a0]+a1, g2;
+    st.low [a0]-a1, 4;
+    st.low [a0]+a1, 3;
+    st.low [a0]-a1, g2;
+    fill.q [rV], g0:g1:g2:g3;
+    xtrm a4, g3;
+    xtrm a4;
+    xtrm g3;
+    rts;
+    nop;
+    nop;
+    .size _vra_forms, . - _vra_forms

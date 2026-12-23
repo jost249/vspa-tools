@@ -1,0 +1,63 @@
+// Forms that the assembler and the tools need and that neither the public kernels (wifi, vspa-lib)
+// nor the other files here use. Every line is written for this file: one operation with operands of
+// our choice, `learn.py` then tries the other registers, numbers and keywords. Not run anywhere.
+    .section .text
+    .global _more_forms
+    .type _more_forms, @function
+_more_forms:
+    // scalar arithmetic with a number
+    add g0, g1, H;
+    addD.al g0, g1, 1;
+    addS.z g0, 1;
+    cmpS.s g0, 1;
+    cmpS.z g0, 1;
+    div g0, 3;
+    float2fix g0, g1;
+    mpy g0, g1, 3;
+    mvD.eq g0, 1;
+    rsub.s g0, 1;
+    xor g0, g1, 1;
+    // loads and stores with a register step or index
+    ld g0, [a0]+a1;
+    ldh.s g0, [a0+g1];
+    sth [a0+g1], g0;
+    sth [a0]+a1, g0;
+    st [a0]+1, H;
+    st [sp]+1, H;
+    ld [g0]-a1;
+    ld.br [a0]+a1;
+    st.llr8 [a0]+a1;
+    st.high [a0]+1, g0;
+    // vector rows
+    ld.l2l R0;
+    ld.replace_h R0;
+    rmad.sau;
+    rrt;
+    // row pointers
+    mv.h [rV], g0;
+    mv.w [rV], 1;
+    set.VRAincr 1, 2, 3, 4, 5;
+    // three words for the S0 and S1 modes
+    set.Smode S0chs, S0straight, S1real1;
+    // stack, jumps, waits
+    pushm g0, g1, g2;
+    popm g0, g1, g2;
+    jmp 1:;
+    nop;
+    nop;
+    jmp.gt 1:;
+    nop;
+    nop;
+    nopS;
+    rts;
+    nop;
+    nop;
+    .size _more_forms, . - _more_forms
+
+    // IPPU
+    .ippu
+    .section .itext
+    .global _more_forms_ippu
+_more_forms_ippu:
+    mv as0, a1;
+    .vcpu

@@ -1,0 +1,30 @@
+// Forms a compiler backend's instruction selection needs that no corpus kernel
+// uses: the remaining condition codes of mv / jmp, ldh.s with an immediate offset, and the
+// scalar multiply / divide / modulo. Learned from like the corpus (encoding/corpus.py EXTRA);
+// not run anywhere.
+    .section .text
+    .global _backend_forms
+    .type _backend_forms, @function
+_backend_forms:
+    mv.lt g0, 7;
+    mv.le g0, 7;
+    mv.gt g0, 7;
+    mv.ge g0, 7;
+    mv.hi g0, 7;
+    mv.hs g0, 7;
+    mv.ls g0, 7;
+    mv.ls g0, g1;
+    mv.cs g0, g1;
+    mv.mi g0, g1;
+    mv.pl g0, g1;
+    jmp.cs _backend_forms;
+    jmp.pl _backend_forms;
+    jmp.cc _backend_forms;
+    ldh.s g0, [a0+3];
+    mpy.s g0, g0, g1;
+    div.s g0, g0, g1;
+    mod.s g0, g0, g1;
+    rts;
+    nop;
+    nop;
+    .size _backend_forms, . - _backend_forms

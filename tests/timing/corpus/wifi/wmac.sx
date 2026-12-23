@@ -1,0 +1,1062 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// wmac -- the VSPA real-time MAC of the 802.11 station in hand assembly (VSPA2 scalar code).
+// Spec / bit-exact twin: python/wifi_mac_model.py; API include/wifi_mac.h; layout
+// include/wmac_layout.h; data in src/wifi_mac.c; design doc/wifi_mac.md.
+//
+// Conventions (measured / from the ISA manual, see also kernels/wifi_dsss/src/wds_rx.sx):
+//  - C ABI: g0, g1, g2 = integer arguments, a0 = pointer argument; g8.., a12.. are callee-saved.
+//    This file uses g0..g7 and a0..a2 only, so nothing is saved.
+//  - A load result is usable 3 ops later (the ISS models it: a violation shows in the gate);
+//    a cmp / btst feeds a predicated op or a conditional jump / jsr with one op in between; ALU
+//    ops other than cmp / btst leave the flags alone.  jmp / jsr / rts have two delay slots that
+//    always execute: a conditional jsr's delay slots set up the callee's arguments whether or not
+//    it is taken.  Loads and stores cannot be predicated; ALU ops can.
+//  - Size: two short ops share one 8-byte packet; a branch and each of its delay slots take a
+//    packet of their own, so decisions are predicated, branches are few and tail calls fall
+//    through where the layout allows (txs -> status -> act, sig -> resolve, req -> backoff).
+//    'make lint' (tests) checks the load-use and flag-setup distances.
+//  - Wrap-safe time compare: 'cmp a, b' then .mi <=> s32(a - b) < 0 (the N flag of the 32-bit
+//    difference; the signed .lt would also look at V).
+//  - Internal helpers and what they clobber:
+//      act      append the action {g0, g1, g2, g3}              clobbers g5
+//  - -DWMAC_ACT (the station image, kernels/wifi_sta): no action ring. Every action goes straight to the
+//    station's handler of its kind (ACT_ARM .. ACT_STAGE below = _wsta_h_<kind>), entered with the action in
+//    g0..g3 (g0 = kind | aux << 8) while the MAC call is still running; a handler clobbers g0..g7 and a0..a6,
+//    so every site reloads what it uses after a non-tail call (wmac_tick, wmac_end: the same code in both
+//    builds, the module gate runs it with the ring).
+//      status   g6 = result, g3 = level -> STATUS, ST = IDLE    clobbers g0..g6
+//      resolve  g6 = cancel reason (0 = GO) -> CANCEL / GO      clobbers g0..g6
+//      backoff  B = LFSR & CW, REM = B * slot, ST = BACKOFF     clobbers g4..g7
+//      miss     ACK-wait failed: retry (backoff) or NOACK       clobbers g0..g7
+//      hdr_in   address filter + ACK arming, g0..g2 = PSDU w0..w2  clobbers g0..g7
+#include "wmac_layout.h"
+#if defined(WSTA_LDIMG) || defined(WSTA_LDDESC)   // (the station image's loader build: kernels/wifi_sta/include)
+#include "wsta_ldimg.h"
+#endif
+
+#define S(k)    _wmac_s + 2 * (k)
+#define C(k)    _wmac_cfg + 2 * (k)
+#define R(k)    _wmac_rq + 2 * (k)
+#ifndef WSTA_M4TX
+#define WSTA_M4TX 0
+#endif
+#ifndef WIFI_HT_AMPDU
+#define WIFI_HT_AMPDU 0
+#endif
+// WIFI_HT_BAR: the BlockAckReq answer (docs/BAR.md; kernels/wifi_sta: the same default)
+#ifndef WIFI_HT_BAR
+#define WIFI_HT_BAR (WIFI_HT_AMPDU && WSTA_M4TX)
+#endif
+#ifndef WMAC_M4TX
+#define WMAC_M4TX WSTA_M4TX
+#endif
+// WMAC_M4TX = 1 (make M4TX=1, docs/PH3.md; owner decision 2): the module's M4 owns the TX queue: one TX command (TXC,
+// 32 words) per ATTEMPT behind the config words in wmac_cfg (it rides with the config refresh; the M4's kick makes the
+// next segment refresh), SEQ = TXC word 31 (the last word: the DMA writes ascending, so a new SEQ means the whole command
+// has landed), the backoff in samples at WMAC_R_REM (drawn by the M4: CW, retry, RLIM are its), the PSDU job of this
+// attempt at WMAC_R_OFF0 / _N0; the result goes into the status block (words 12, 15, st_head + 1). No FETCH, no request
+// parsing, no LFSR / CW / retry / descriptor choice, no status ring here. CCA, DIFS and the slot countdown stay here.
+#if WMAC_M4TX
+#define _wmac_rq (_wmac_cfg + 2 * WMAC_CFG_WORDS)
+#undef WMAC_R_SEQ
+#define WMAC_R_SEQ 31
+#endif
+#ifndef WMAC_M4STG
+#define WMAC_M4STG 0
+#endif
+// WMAC_M4STG = 1 (draft): the ACK stage block comes with every config refresh (the station gates the refresh while a
+// response is armed or on air): no STAGE job, no staged-RA copy
+#ifndef WMAC_M4HB
+#define WMAC_M4HB 0
+#endif
+// WMAC_M4HB = 1 (draft): the host heartbeat watchdog is the M4's (it clears FLAG_TX_ARMED)
+#ifndef WMAC_M4MAP
+#define WMAC_M4MAP WIFI_HT_BAR
+#endif
+// WMAC_M4MAP = 1: config word WMAC_C_BASIC = the control-response map (2 bits per rate index r at bits 31-2r..30-2r: the
+// response variant),
+// precomputed off the VSPA from the basic-rate set. On in the BAR images (docs/BAR.md 2: -48 B; the host driver writes
+// it, lak_resp_map(), at every configure -- per-association configuration, not per-frame work)
+#ifndef WSTA_ATX
+#define WSTA_ATX 0
+#endif
+// WSTA_ATX = 1 (make STA_ATX=1, docs/AMPDU_TX.md; needs WMAC_M4TX): a Block Ack to us (FC octet 0 0x94) answers the
+// ACK-wait as an ACK does (after an own A-MPDU or a BlockAckReq), and every status names the answer's record: status-block
+// word 0 = rec_head at the status (the next record the station mirrors: the ACK / BA of an ACKED status). The M4 reads the
+// bitmap from that record (docs/AMPDU_TX.md 3).
+#define WMAC_R_REM 3
+#define SB_TXRES 12
+#define SB_ANSREC 0                 // (WSTA_ATX) the answer's record index (word 0: tx_tail, unused with WMAC_M4TX)
+#define SB_TXLVL 15
+#if WMAC_M4STG
+#define RA0 C(WMAC_C_RA0)
+#define RA1 C(WMAC_C_RA1)
+#else
+#define RA0 S(WMAC_S_RA0)
+#define RA1 S(WMAC_S_RA1)
+#endif
+#ifdef WMAC_ACT
+// The station's handlers of TX, STAGE, ARMST, FETCH and STATUS are inline in this file (the station core's state words
+// and its job queue `_wsta_jq_put`, kernels/wifi_sta/src/wsta_asm.sx); ARM and GO jump to `_wsta_h_arm` / `_wsta_h_go`
+// with the store index / the cancel reason in g0 (no action word).
+#include "wsta_layout.h"
+#define ACT_ARM    _wsta_h_arm
+#define ACT_GO     _wsta_h_go
+#define WS(k)   _wsta + 2 * (k)
+#define WSB(k)  _wsta_sb + 2 * (k)
+#define HC_TX_BASE 9                // host config words of the station (kernels/wifi_sta/include/wsta.h)
+#define HC_TX_SLOT_BYTES 11
+#define HC_ST_BASE 14
+#define HC_ST_ENTRIES 15
+#define HC_ACK_STORE 20
+#define WJ_WR   0x10000             // host-job flags (wsta_asm.sx)
+#define WJ_HDR  0x20000
+#define WJ_STG  0x80000
+#else
+#define ACT_ARM    act
+#define ACT_GO     act
+#define ACT_FETCH  act
+#define ACT_TX     act
+#define ACT_STATUS act
+#define ACT_ARMST  act
+#define ACT_STAGE  act
+#endif
+
+    .section .text
+
+// ---------------------------------------------------------------------------------------------
+// void wmac_txs(uint32_t t /* g0 */, uint32_t nslots /* g1 */, uint32_t is_ack /* g2 */)
+// Our transmission started: TXE / TFREE = its end; for the pending request: ATT += 1, then the
+// ACK-wait (NEED_ACK) or status 1 right away.  Falls through into status.
+    .global _wmac_txs
+    .type _wmac_txs, @function
+_wmac_txs:
+    mpy g1, 80;
+    ld g3, S(WMAC_S_TXE);
+    ld g4, S(WMAC_S_TFREE);
+    ld g5, S(WMAC_S_ST);
+    ld g6, R(WMAC_R_FLAGS);
+    add g0, g0, g1;                 // e = t + 80 nslots
+    cmp g3, g0;
+    ld g7, C(WMAC_C_ACKTO);
+    mv.mi g3, g0;                   // TXE = later(TXE, e)
+    cmp g4, g0;
+    ld g1, S(WMAC_S_DACK);
+    mv.mi g4, g0;                   // TFREE = later(TFREE, e)
+    st S(WMAC_S_TXE), g3;
+    mv g3, g5;
+    st S(WMAC_S_TFREE), g4;
+    xor g3, 3;
+    or g2, g2, g3;                  // g2 != 0: not ours (an ACK, or no request in TXPEND)
+    add g0, g0, g7;
+    btst g6, 1;                     // TF_DSSS: + DSSS_EXTRA
+    mv g3, WMAC_DSSS_EXTRA;
+    add.ne g0, g0, g3;              // DACK = e + ACKTO (+ DSSS_EXTRA)
+    cmp g2, 0;
+    mv g4, 4;
+    mv.eq g5, g4;                   // ours: ST = WAITACK
+    mv.ne g0, g1;                   // not ours: DACK unchanged
+    st S(WMAC_S_ST), g5;
+    btst g6, 0;                     // TF_NEED_ACK: the ACK-wait decides later
+    mv g3, 1;
+    mv.ne g2, g3;
+    cmp g2, 0;
+    mv g6, WMAC_S_ACKED;
+    jmp.ne ret;
+    mv g3, 0;
+    st S(WMAC_S_DACK), g0;
+// status: g6 = result, g3 = level -> STATUS | res << 8 | ATT << 16, NOW, SEQ, level;
+// ST = IDLE, TAIL += 1.  Falls through into act.  status2: the same with g4 = ATT and g2 = SEQ
+// loaded by the caller (in its jump's delay slots).
+#if WMAC_M4TX
+// status (M4TX): g6 = result, g3 = level -> status block words SB_TXRES = result | SEQ << 8, SB_TXLVL = level,
+// st_head + 1, the status block job (the station's _wsta_sb_put); ST = IDLE. The M4 answers with the next TX command.
+status:
+    ld g2, R(WMAC_R_SEQ);
+    ld g5, WSB(SB_ST_HEAD);
+#if WSTA_ATX
+    ld g7, WSB(SB_REC_HEAD);        // (the answer's record: the ACK / BA that ended the wait is mirrored next)
+#endif
+    mv g4, 0;
+    st S(WMAC_S_ST), g4;
+    st WSB(SB_TXLVL), g3;
+#if WSTA_ATX
+    st WSB(SB_ANSREC), g7;
+#endif
+    sl g2, g2, 8;
+    or g2, g2, g6;
+    add g5, 1;
+    jmp _wsta_sb_put;
+    st WSB(SB_TXRES), g2;
+    st WSB(SB_ST_HEAD), g5;
+#else
+status:
+    ld g4, S(WMAC_S_ATT);
+    ld g2, R(WMAC_R_SEQ);
+status2:
+    ld g1, S(WMAC_S_NOW);
+    ld g5, S(WMAC_S_TAIL);
+    sl g0, g6, 8;
+    add g0, WMAC_A_STATUS;
+    sl g4, g4, 16;
+    or g0, g0, g4;
+    add g5, 1;
+    mv g4, 0;
+#ifdef WMAC_ACT
+// the station's STATUS handler: the action is the status entry (the host formats it), into the entry buffer
+// st_head & 1, then the job to the host's entry st_head & (entries - 1) and the status block with tx_tail and
+// st_head + 1 (_wsta_mir_tail)
+    st S(WMAC_S_TAIL), g5;
+    st S(WMAC_S_ST), g4;
+    ld g4, WSB(SB_ST_HEAD);
+    ld g6, C(HC_ST_ENTRIES);
+    mv g7, _wsta_stbuf;             // (16-byte aligned: a host-DMA source)
+    st WSB(SB_TX_TAIL), g5;
+    mv g5, 8;
+    btst g4, 0;
+    sub g6, 1;
+    add.ne g7, g7, g5;              // entry buffer st_head & 1
+    st [g7 + 2], g1;
+    st [g7 + 4], g2;
+    st [g7 + 6], g3;
+    st [g7 + 0], g0;
+    and g1, g6, g4;
+    ld g6, C(HC_ST_BASE);           // (+ 16 (st_head & (entries - 1)) in mir_tail's call slot)
+    add g4, 1;
+    sl g1, g1, 4;
+    st WSB(SB_ST_HEAD), g4;
+    jmp _wsta_mir_tail;
+    mv g0, g7;
+    mv g2, 16 | WJ_WR;
+#else
+    st S(WMAC_S_TAIL), g5;
+    st S(WMAC_S_ST), g4;
+// act: append the action {g0, g1, g2, g3} to the ring, AH += 1
+act:
+    ld g5, S(WMAC_S_AP);
+    nop;
+    nop;
+    nop;
+    stS [g5+0], g0;
+    stS [g5+2], g1;
+    stS [g5+4], g2;
+    stS [g5+6], g3;
+    add g5, 8;      rts;
+    bclr g5, g5, 6;                 // the ring is 64 halfwords at a 128-halfword boundary
+    st S(WMAC_S_AP), g5;
+#endif
+#endif
+    .size _wmac_txs, . - _wmac_txs
+
+// ---------------------------------------------------------------------------------------------
+// void wmac_sig(uint32_t ts /* g0 */, uint32_t te /* g1 */, uint32_t rate /* g2 */)
+// A frame begins: unless it is our own echo (it began before the end of our last TX), the medium
+// is busy until te, the ACK-wait is extended to te + VSLACK if it began inside it, and an ACK
+// still armed for the previous frame is cancelled.  Falls through into resolve.
+    .global _wmac_sig
+    .type _wmac_sig, @function
+_wmac_sig:
+    ld g3, S(WMAC_S_TXE);
+    ld g5, S(WMAC_S_TFREE);
+    ld g7, S(WMAC_S_DACK);
+    ld g6, S(WMAC_S_ST);
+    st S(WMAC_S_FS), g0;
+    st S(WMAC_S_FE), g1;
+    st S(WMAC_S_FR), g2;
+    sub g4, g0, g3;                 // s32(ts - TXE) < 0: our own transmission, heard back
+    sr g4, g4, 31;
+    sl g4, g4, 2;                   // FF = IGN (echo) or 0
+    cmp g5, g1;
+    st S(WMAC_S_FF), g4;
+    mv.mi g5, g1;                   // TFREE = later(TFREE, te)
+    add g1, WMAC_VSLACK;
+    cmp g7, g1;
+    st S(WMAC_S_TFREE), g5;
+    mv.pl g1, g7;                   // later(DACK, te + VSLACK)
+    ld g4, S(WMAC_S_ACK);
+    cmp g7, g0;                     // s32(DACK - ts) < 0: began after the deadline: no
+    cmp g6, 4;
+    mv.mi g1, g7;
+    mv.ne g1, g7;                   // only while waiting for our ACK
+    st S(WMAC_S_DACK), g1;
+    cmp g4, 0;                      // an ACK still armed for the previous frame
+    mv g6, WMAC_X_SUPERSEDED;
+    jmp.eq ret;
+    ld g2, S(WMAC_S_ACKIDX);
+    ld g1, S(WMAC_S_ACKAT);
+// resolve: the verdict on the armed ACK, g6 = 0 GO / reason -> GO | idx << 8 | g6 << 12; ACK = 0.
+// The caller loads g2 = ACKIDX and g1 = ACKAT at least two ops before the jump / call (its delay
+// slots will do): the first use of g2 is the third op here.
+resolve:
+#ifdef WMAC_ACT
+    ld g5, WS(W_KIND);              // (the GO handler's: an ACK is armed in the station)
+    mv g3, 0;
+    jmp ACT_GO;                     // (reason g0, kind g5)
+    mv g0, g6;
+#else
+    sl g6, g6, 12;
+    mv g3, 0;
+    sl g2, g2, 8;
+    or g0, g2, g6;
+    add g0, WMAC_A_GO;
+    jmp ACT_GO;                     // ..., ACK start, 0, 0
+    mv g2, 0;
+#endif
+    st S(WMAC_S_ACK), g3;
+    .size _wmac_sig, . - _wmac_sig
+
+#if !WMAC_M4TX
+// ---------------------------------------------------------------------------------------------
+// void wmac_req(void): the header requested by FETCH is in wmac_rq.  Falls through into backoff.
+// _wmac_req_p (the station image): entered with `ld g1, _wmac_rq + 2 * WMAC_R_MAGIC` in the call's slot (harmless
+// when a conditional call is not taken); the C entry _wmac_req jumps to it with that load in a slot (a jump: the
+// linker drops every function nobody references by name; the image does not link the C entry).
+    .global _wmac_req
+    .type _wmac_req, @function
+_wmac_req:
+    jmp _wmac_req_p;
+    ld g1, R(WMAC_R_MAGIC);
+    nop;
+    .size _wmac_req, . - _wmac_req
+    .global _wmac_req_p
+    .type _wmac_req_p, @function
+_wmac_req_p:
+    ld g0, S(WMAC_S_ST);
+    ld g2, R(WMAC_R_CW);
+    ld g5, S(WMAC_S_NOW);
+    sr g1, g1, 16;
+    cmp g0, 1;
+    mv g6, WMAC_S_DROPPED;
+    jmp.ne ret;
+    sl g2, g2, 16;
+    sr g2, g2, 16;                  // CWmin
+    cmp g1, 0x5152;                 // "TXRQ": its high half suffices against an empty / garbage slot
+    mv g3, 0;
+    jmp.ne status;
+    st S(WMAC_S_CW), g2;
+    st S(WMAC_S_TREQ), g5;
+// backoff: B = LFSR & CW, REM = B * slot, ST = BACKOFF
+backoff:
+    ld g4, S(WMAC_S_LFSR);
+    ld g5, C(WMAC_C_IFS);
+    ld g6, S(WMAC_S_CW);
+    ld g1, S(WMAC_S_NOW);
+    mv g7, WMAC_LFSR_POLY;
+    btst g4, 0;
+    sr g4, g4, 1;
+    xor.ne g4, g4, g7;
+    sl g5, g5, 16;
+    st S(WMAC_S_LFSR), g4;
+    and g4, g4, g6;                 // B
+    sr g5, g5, 16;                  // slot
+    mpy g4, g4, g5;
+    mv g5, 2;
+    st S(WMAC_S_TREQ), g1;          // the CCA timeout runs per backoff, not per request (W14, docs/W14_SILICON_CCA.md)
+    rts;
+    st S(WMAC_S_ST), g5;
+    st S(WMAC_S_REM), g4;
+    .size _wmac_req_p, . - _wmac_req_p
+
+// miss: ATT < RLIM -> CW = min(2 CW + 1, CWmax), new backoff; else status NOACK
+miss:
+    ld g5, R(WMAC_R_RLIM);
+    ld g4, S(WMAC_S_ATT);
+    ld g2, S(WMAC_S_CW);
+    ld g7, R(WMAC_R_CW);
+    mv g3, 0;
+    mv g6, WMAC_S_NOACK;
+    cmp g4, g5;                     // ATT >= RLIM: give up
+    sl g2, g2, 1;
+    jmp.hs status;
+    sr g7, g7, 16;                  // CWmax
+    add g2, 1;
+    cmp g2, g7;
+    jmp backoff;
+    mv.hi g2, g7;                   // CW = min(2 CW + 1, CWmax)
+    st S(WMAC_S_CW), g2;
+
+#endif
+
+// ---------------------------------------------------------------------------------------------
+// void wmac_tick(uint32_t now /* g0 */, uint32_t ed /* g1 */, uint32_t cs /* g2 */)
+    .global _wmac_tick
+    .type _wmac_tick, @function
+_wmac_tick:
+    ld g3, S(WMAC_S_NOW);
+    ld g4, C(WMAC_C_ED_THR);
+    ld g6, S(WMAC_S_TXE);
+    ld g7, S(WMAC_S_TFREE);
+    st S(WMAC_S_NOW), g0;
+    mv g5, 0;
+    cmp g1, g4;                     // ed - thr (unsigned)
+    st S(WMAC_S_PREV), g3;
+    mv g1, 1;
+    mv.hs g5, g1;
+    cmp g4, 0;
+#if WMAC_M4HB
+    nop;
+#else
+    ld g3, S(WMAC_S_HBT);
+#endif
+    mv.eq g5, g4;                   // threshold 0: ED off
+    or g5, g5, g2;                  // medium physically busy = ED | carrier sense
+    sub g1, g0, WMAC_CLAMP;         // floor: past times are kept >= now - 2^24
+    cmp g6, g1;
+#if WMAC_M4HB
+    nop;
+#else
+    ld g2, C(WMAC_C_HB);
+#endif
+    mv.mi g6, g1;                   // TXE clamp
+    cmp g7, g1;
+    st S(WMAC_S_TXE), g6;
+    mv.mi g7, g1;                   // TFREE clamp
+    cmp g7, g0;
+    mv g4, g7;
+    mv.mi g4, g0;                   // later(TFREE, now)
+    cmp g5, 0;
+#if WMAC_M4HB
+    nop;
+    mv.ne g7, g4;                   // busy: TFREE = later(TFREE, now)
+    st S(WMAC_S_TFREE), g7;
+#else
+    ld g6, S(WMAC_S_HBV);
+    mv.ne g7, g4;                   // busy: TFREE = later(TFREE, now)
+    cmp g3, g1;
+    st S(WMAC_S_TFREE), g7;
+    mv.mi g3, g1;                   // HBT clamp
+    ld g4, C(WMAC_C_HBTO);
+#endif
+    ld g5, C(WMAC_C_FLAGS);
+    ld g7, C(WMAC_C_IFS);
+#if WMAC_M4HB
+    ld g6, S(WMAC_S_ARMED);
+    mv g2, 1;                       // (the M4 watches the host: it clears the flag)
+#else
+    cmp g2, g6;                     // heartbeat moved: HBT = now
+    st S(WMAC_S_HBV), g2;
+    mv.ne g3, g0;
+    ld g6, S(WMAC_S_ARMED);
+    st S(WMAC_S_HBT), g3;
+    sub g3, g0, g3;                 // now - HBT
+    cmp g3, g4;
+    mv g2, 0;
+    mv g1, 1;
+    mv.lo g2, g1;                   // heartbeat fresh
+#endif
+    btst g5, 2;                     // FLAG_TX_ARMED
+    mv g3, 0;
+#ifdef WMAC_ACT
+    ld g5, WS(W_TXQ);
+#endif
+    mv.eq g2, g3;
+    cmp g7, 0;
+    mv g1, g0;
+    mv.eq g2, g3;                   // arm = flag && fresh && IFS configured
+    mv g7, g2;
+    st S(WMAC_S_ARMED), g2;
+    cmp g2, g6;
+    mv g2, 0;
+#ifdef WMAC_ACT
+// the station's ARMST handler: armed or not, nothing may be pending or on air across the change (TXQ = 0, tx_stop)
+    sub.ne g5, g5, g5;
+    jsr.ne _wsta_tx_stop;
+    st WS(W_TXQ), g5;               // (unchanged unless the arming changed)
+    nop;
+#else
+    jsr.ne ACT_ARMST;               // ARMST | arm << 8, now, 0, 0
+    sl g0, g7, 8;
+    add g0, WMAC_A_ARMST;
+#endif
+#if !WMAC_M4STG
+// ACK store staging: flag set, RA differs from the staged one, no ACK armed
+#ifdef WMAC_ACT
+    ld g2, C(WMAC_C_FLAGS);
+    ld g0, S(WMAC_S_ACK);
+    ld g3, C(WMAC_C_RA0);
+    ld g4, C(WMAC_C_RA1);
+    ld g5, S(WMAC_S_RA0);
+    ld g6, S(WMAC_S_RA1);
+    mv g7, 0;
+    btst g2, 3;                     // FLAG_ACK_STAGE
+    xor g1, g5, g3;
+    xor g2, g6, g4;
+    or g1, g1, g2;                  // != 0: the RA changed
+    mv.eq g1, g7;                   // flag clear: no
+    cmp g0, 0;
+    mv g0, _wsta_ackx + 2 * WSTA_X_STG;
+    mv.ne g1, g7;                   // an ACK armed: not now
+    cmp g1, 0;
+    nop;
+    mv.ne g5, g3;
+    mv.ne g6, g4;
+    st S(WMAC_S_RA0), g5;
+    st S(WMAC_S_RA1), g6;
+// the station's STAGE handler: the host's ACK stage block (the ACK PSDU + FCS, seed, OFDM gain words) into wsta_stg
+// by one host job; on its completion the station encodes the ACK from it at ARM
+    jsr.ne _wsta_jq_put;            // (DMEM g0, host offset g1, bytes | flags g2)
+    ld g1, C(HC_ACK_STORE);
+    mv g2, ((WSTA_X_ALL - WSTA_X_STG) << 2) | WJ_STG;   // (M4PAR: + the M4's response blocks behind the stage block)
+#else
+    ld g2, C(WMAC_C_FLAGS);
+    ld g0, S(WMAC_S_ACK);
+    ld g3, C(WMAC_C_RA0);
+    ld g4, C(WMAC_C_RA1);
+    ld g5, S(WMAC_S_RA0);
+    ld g6, S(WMAC_S_RA1);
+    mv g7, 0;
+    btst g2, 3;                     // FLAG_ACK_STAGE
+    xor g1, g5, g3;
+    xor g2, g6, g4;
+    or g1, g1, g2;                  // != 0: the RA changed
+    mv.eq g1, g7;                   // flag clear: no
+    cmp g0, 0;
+    mv g0, WMAC_A_STAGE;
+    mv.ne g1, g7;                   // an ACK armed: not now
+    cmp g1, 0;
+    mv g2, g3;
+    mv.ne g5, g3;
+    mv.ne g6, g4;
+    st S(WMAC_S_RA0), g5;
+    st S(WMAC_S_RA1), g6;
+    jsr.ne ACT_STAGE;               // STAGE, now, RA0, RA1
+    mv g3, g4;
+    ld g1, S(WMAC_S_NOW);
+#endif
+#endif
+#if WMAC_M4TX
+// fast path: no new TX command, nothing in work, no ACK armed -> done
+    ld g1, S(WMAC_S_NOW);           // (after the call: a handler clobbers every register)
+    ld g5, R(WMAC_R_SEQ);
+    ld g6, S(WMAC_S_TAIL);          // (the SEQ taken last)
+    ld g4, S(WMAC_S_ACK);
+    ld g3, S(WMAC_S_ST);
+    ld g7, S(WMAC_S_ARMED);
+    xor g5, g5, g6;
+    or g5, g5, g4;
+    or g3, g3, g5;
+    cmp g3, 0;
+    mv g3, WMAC_X_DISARMED;         // (for the armed ACK below)
+    jmp.eq ret;
+    ld g5, S(WMAC_S_ACKAT);
+    mv g2, 0;
+// the armed ACK: disarmed -> CANCEL(DISARMED); no verdict 20 us after its start -> CANCEL(LATE)
+    cmp g7, 0;
+    sub g4, g2, g4;                 // (g4 = ACK from the fast path)
+    add g5, WMAC_LATE;
+    sub g6, g5, g1;
+    sr g6, g6, 31;                  // 1: late (s32(ACKAT + LATE - now) < 0)
+    sl g6, g6, 2;                   // WMAC_X_LATE or 0
+    mv.eq g6, g3;                   // disarmed: WMAC_X_DISARMED
+    and g6, g6, g4;                 // no ACK armed: nothing
+    cmp g6, 0;
+    ld g2, S(WMAC_S_ACKIDX);        // (resolve's g2, g1)
+    jsr.ne resolve;
+    ld g1, S(WMAC_S_ACKAT);
+    nop;
+// disarmed with an attempt in work: dropped
+    ld g7, S(WMAC_S_ARMED);         // (again after the call: a handler clobbers every register)
+    ld g2, S(WMAC_S_ST);
+    mv g3, 0;
+    mv g6, WMAC_S_DROPPED;
+    mv g5, g7;
+    sub g5, 1;                      // armed: 0, disarmed: all ones
+    and g5, g2, g5;
+    cmp g5, 2;
+    nop;
+    jsr.hs status;                  // BACKOFF / TXPEND / WAITACK: dropped
+    nop;
+    nop;
+// state machine
+    ld g3, S(WMAC_S_ST);
+    ld g0, S(WMAC_S_NOW);
+    ld g1, S(WMAC_S_DACK);
+    ld g4, R(WMAC_R_SEQ);
+    ld g5, S(WMAC_S_TAIL);
+    ld g7, S(WMAC_S_ARMED);
+    cmp g3, 2;
+    mv g2, -1;
+    jmp.eq tk_bo;
+    sub g1, g0, g1;                 // now - DACK
+    xor g4, g4, g5;                 // != 0: a TX command not taken yet
+    cmp g3, 4;
+    mv g6, WMAC_S_NOACK;
+    mv.ne g1, g2;                   // not WAITACK: no miss
+    cmp g1, 0;
+    cmp g3, 0;
+    jmp.ge status;                  // WAITACK, deadline reached: NOACK (the retry is the M4's next command)
+    mv g3, 0;
+    cmp g7, 0;
+// IDLE: take the command: its backoff (the M4 drew it), ST = BACKOFF
+    sub.ne g4, g4, g4;              // not IDLE: no (the flags of cmp g3, 0: two ops back is the mv)  lint:ok
+    sub.eq g4, g4, g4;              // not armed: no (the flags of cmp g7, 0)
+    cmp g4, 0;
+    ld g5, R(WMAC_R_REM);
+    jmp.eq ret;
+    ld g7, R(WMAC_R_SEQ);
+    mv g6, 2;
+    st S(WMAC_S_ST), g6;
+    st S(WMAC_S_TREQ), g0;  rts;
+    st S(WMAC_S_REM), g5;
+    st S(WMAC_S_TAIL), g7;
+// BACKOFF: CCA timeout; else consume the idle time after TFREE + DIFS (and after the previous tick); hand the frame
+// to the station's TX engine when the backoff is used up (the PSDU of this attempt: WMAC_R_OFF0, the engine reads it)
+tk_bo:
+    ld g1, S(WMAC_S_TREQ);
+    ld g2, C(WMAC_C_CCATO);
+    ld g4, S(WMAC_S_TFREE);
+    ld g5, C(WMAC_C_IFS);
+    ld g7, S(WMAC_S_PREV);
+    sub g1, g0, g1;                 // now - TREQ
+    cmp g1, g2;
+    mv g6, WMAC_S_CCA_TO;
+    jmp.hs status;
+    sub g3, g4, g0;                 // the CCA timeout's level word: TFREE - now
+    sr g5, g5, 16;                  // DIFS
+    add g4, g4, g5;
+    cmp g4, g7;
+    ld g3, S(WMAC_S_REM);
+    mv.mi g4, g7;                   // later(TFREE + DIFS, PREV)
+    sub g1, g0, g4;                 // d
+    mv g2, g0;
+    cmp g1, 0;
+    sub g5, g3, g1;
+    mv.gt g3, g5;                   // d > 0: REM -= d
+    mv g6, 1;
+    mv.gt g6, g3;                   // transmit iff d > 0 and REM <= 0
+    st S(WMAC_S_REM), g3;
+    cmp g6, 0;
+    add g2, WMAC_LEAD;
+    jmp.gt ret;
+    mv g6, 3;
+    mv g5, 1;
+    st S(WMAC_S_ST), g6;
+    st WS(W_Q_T20), g2;     rts;
+    st WS(W_TXQ), g5;
+    nop;
+#else
+// fast path: no request, nothing in the TX queue, no ACK armed -> done
+    ld g1, S(WMAC_S_NOW);           // (after the call: a handler clobbers every register)
+    ld g5, C(WMAC_C_TX_HEAD);
+    ld g6, S(WMAC_S_TAIL);
+    ld g4, S(WMAC_S_ACK);
+    ld g3, S(WMAC_S_ST);
+    ld g7, S(WMAC_S_ARMED);
+    xor g5, g5, g6;
+    or g5, g5, g4;
+    or g3, g3, g5;
+    cmp g3, 0;
+    mv g3, WMAC_X_DISARMED;         // (for the armed ACK below)
+    jmp.eq ret;
+    ld g5, S(WMAC_S_ACKAT);
+    mv g2, 0;
+// the armed ACK: disarmed -> CANCEL(DISARMED); no verdict 20 us after its start -> CANCEL(LATE)
+// (the twin cancels on the transition only: nothing can be armed while disarmed, so equal)
+    cmp g7, 0;
+    sub g4, g2, g4;                 // (g4 = ACK from the fast path)
+    add g5, WMAC_LATE;
+    sub g6, g5, g1;
+    sr g6, g6, 31;                  // 1: late (s32(ACKAT + LATE - now) < 0)
+    sl g6, g6, 2;                   // WMAC_X_LATE or 0
+    mv.eq g6, g3;                   // disarmed: WMAC_X_DISARMED
+    and g6, g6, g4;                 // no ACK armed: nothing
+    cmp g6, 0;
+    ld g2, S(WMAC_S_ACKIDX);        // (resolve's g2, g1)
+    jsr.ne resolve;
+    ld g1, S(WMAC_S_ACKAT);
+    nop;
+// disarmed: drop the request (a FETCH not yet answered just goes back to IDLE); equal to the
+// twin's transition-only drop because nothing is fetched while disarmed
+    ld g7, S(WMAC_S_ARMED);         // (again after the call: a handler clobbers every register)
+    ld g2, S(WMAC_S_ST);
+    mv g3, 0;                       // (the disarmed part's)
+    mv g6, WMAC_S_DROPPED;
+    mv g5, g7;
+    sub g5, 1;                      // armed: 0, disarmed: all ones
+    and g5, g2, g5;
+    cmp g5, 1;
+    cmp g5, 2;
+    mv.eq g2, g3;                   // FETCH -> IDLE
+    st S(WMAC_S_ST), g2;
+    jsr.hs status2;                 // BACKOFF / TXPEND / WAITACK: dropped
+    ld g4, S(WMAC_S_ATT);           // (status's g4, g2)
+    ld g2, R(WMAC_R_SEQ);
+// state machine
+    ld g3, S(WMAC_S_ST);
+    ld g0, S(WMAC_S_NOW);
+    ld g1, S(WMAC_S_DACK);
+    ld g4, C(WMAC_C_TX_HEAD);
+    ld g5, S(WMAC_S_TAIL);
+    ld g6, S(WMAC_S_ARMED);
+    ld g7, C(WMAC_C_TX_SLOTS);
+    cmp g3, 2;
+    mv g2, -1;
+    jmp.eq tk_bo;
+    sub g1, g0, g1;                 // now - DACK
+    xor g4, g4, g5;                 // head != tail
+    cmp g3, 4;
+    sub g7, 1;
+    mv.ne g1, g2;                   // not WAITACK: no miss
+    cmp g1, 0;
+    and g7, g7, g5;
+    jmp.ge miss;                    // WAITACK, deadline reached
+    cmp g6, 0;
+    mv g2, 0;
+// IDLE: fetch the next request
+    mv.eq g4, g2;                   // not armed: no
+    cmp g3, 0;
+#ifdef WMAC_ACT
+    ld g5, C(HC_TX_SLOT_BYTES);
+    mv.ne g4, g2;                   // not IDLE: no
+    cmp g4, 0;
+    mv g6, 1;
+    jmp.eq ret;
+    mpy g5, g5, g7;                 // slot * slot_bytes
+    ld g4, C(HC_TX_BASE);
+// the station's FETCH handler: the request slot's 16-word header into wmac_rq by one host job (then wmac_req());
+// W_SLOT = its byte offset for the TX that follows. ST = FETCH, ATT = 0
+    st S(WMAC_S_ATT), g2;           // (g2 = 0)
+    st S(WMAC_S_ST), g6;
+    mv g0, _wmac_rq;
+    mv g2, (WMAC_RQ_WORDS << 2) | WJ_HDR;
+    jmp _wsta_jq_put;
+    add g1, g4, g5;                 // tx_base + slot * slot_bytes
+    st WS(W_SLOT), g1;
+#else
+    sl g7, g7, 8;
+    mv.ne g4, g2;                   // not IDLE: no
+    cmp g4, 0;
+    mv g0, WMAC_A_FETCH;
+    jmp.eq ret;
+    or g0, g0, g7;
+    ld g1, S(WMAC_S_NOW);
+    mv g6, 1;
+    mv g3, 0;
+    jmp ACT_FETCH;                  // FETCH | slot << 8, now; ST = FETCH, ATT = 0
+    st S(WMAC_S_ATT), g3;
+    st S(WMAC_S_ST), g6;
+#endif
+// BACKOFF: CCA timeout; else consume the idle time after TFREE + DIFS (and after the previous
+// tick); transmit when the backoff is used up
+tk_bo:
+    ld g1, S(WMAC_S_TREQ);
+    ld g2, C(WMAC_C_CCATO);
+    ld g4, S(WMAC_S_TFREE);
+    ld g5, C(WMAC_C_IFS);
+    ld g7, S(WMAC_S_PREV);
+    sub g1, g0, g1;                 // now - TREQ
+    cmp g1, g2;
+    mv g6, WMAC_S_CCA_TO;
+    jmp.hs status;
+    sub g3, g4, g0;                 // the CCA timeout's level word: TFREE - now (W14: > 0 = the medium is still held)
+    sr g5, g5, 16;                  // DIFS
+    add g4, g4, g5;
+    cmp g4, g7;
+    ld g3, S(WMAC_S_REM);
+    mv.mi g4, g7;                   // later(TFREE + DIFS, PREV)
+    sub g1, g0, g4;                 // d
+    ld g2, R(WMAC_R_OFF0);
+    cmp g1, 0;
+    sub g5, g3, g1;
+    mv.gt g3, g5;                   // d > 0: REM -= d
+    mv g6, 1;
+    mv.gt g6, g3;                   // transmit iff d > 0 and REM <= 0
+    st S(WMAC_S_REM), g3;
+    cmp g6, 0;
+    ld g7, R(WMAC_R_N0);
+    jmp.gt ret;
+    ld g4, R(WMAC_R_OFF1);
+    ld g5, R(WMAC_R_N1);
+    ld g6, S(WMAC_S_ATT);
+    mv g1, g0;
+    add g1, WMAC_LEAD;
+    cmp g5, 0;
+    mv g3, g7;
+#ifdef WMAC_ACT
+    ld g7, WS(W_SLOT);
+#endif
+    mv.eq g4, g2;                   // no retry descriptor: descriptor 0 again
+    mv.eq g5, g3;
+    cmp g6, 0;
+    add g6, 1;
+    mv.ne g2, g4;                   // a retry: descriptor 1
+    mv.ne g3, g5;
+    st S(WMAC_S_ATT), g6;           // ATT += 1: transmissions handed to the pump
+#ifdef WMAC_ACT
+// the station's TX handler: start, the descriptor's byte offset in the slot, words latched; the engine takes it
+// when it is idle (an ACK goes first). ST = TXPEND
+    mv g6, 3;
+    mv g5, 1;
+    add g2, g2, g7;
+    st S(WMAC_S_ST), g6;
+    st WS(W_Q_T20), g1;
+    st WS(W_Q_N), g3;   rts;
+    st WS(W_Q_OFF), g2;
+    st WS(W_TXQ), g5;
+#else
+    sl g0, g6, 8;
+    mv g6, 3;
+    jmp ACT_TX;                     // TX | ATT << 8, now + LEAD, offset, words; ST = TXPEND
+    add g0, WMAC_A_TX;
+    st S(WMAC_S_ST), g6;
+#endif
+#endif
+    .size _wmac_tick, . - _wmac_tick
+
+// ---------------------------------------------------------------------------------------------
+// void wmac_init(uint32_t seed /* g0 */, uint32_t now /* g1 */)
+#if WSTA_LDDESC
+// (the station's DMEM image, include/wsta_ldimg.h of kernels/wifi_sta: what wmac_init(seed, 0) writes)
+    LDI mac1, K, _wmac_s, 2 * WMAC_S_NOW, 0
+    LDI mac2, K, _wmac_s, 2 * WMAC_S_HBT, 0
+    LDI mac3, S, _wmac_s, 2 * WMAC_S_LFSR, 0
+    LDI mac4, K, _wmac_s, 2 * WMAC_S_FF, 4
+    LDI mac5, K, _wmac_s, 2 * WMAC_S_TFREE, 0 - WMAC_CLAMP
+    LDI mac6, K, _wmac_s, 2 * WMAC_S_TXE, 0 - WMAC_CLAMP
+    LDI mac7, K, _wmac_s, 2 * WMAC_S_ST, 0
+    LDI mac8, K, _wmac_s, 2 * WMAC_S_ARMED, 0
+    LDI mac9, K, _wmac_s, 2 * WMAC_S_ACK, 0
+    LDI mac10, K, _wmac_s, 2 * WMAC_S_TAIL, 0
+#if !WMAC_M4STG
+    LDI mac11, K, _wmac_s, 2 * WMAC_S_RA0, 0
+    LDI mac12, K, _wmac_s, 2 * WMAC_S_RA1, 0
+#endif
+#endif
+#if !WSTA_LDIMG                     // (the station image with the loader's DMEM image: its start state, no wmac_init)
+    .global _wmac_init
+    .type _wmac_init, @function
+_wmac_init:
+    sub g3, g1, WMAC_CLAMP;
+    mv g2, 0;
+    sl g0, g0, 16;
+    mv g4, 4;
+    sr g0, g0, 16;
+    st S(WMAC_S_NOW), g1;
+    or g0, 1;
+    st S(WMAC_S_HBT), g1;
+    st S(WMAC_S_LFSR), g0;
+    st S(WMAC_S_FF), g4;
+    st S(WMAC_S_TFREE), g3;
+    st S(WMAC_S_TXE), g3;
+    st S(WMAC_S_ST), g2;
+    st S(WMAC_S_ARMED), g2;
+#if !WMAC_M4STG
+    st S(WMAC_S_ACK), g2;
+#endif
+#if WMAC_M4STG
+    st S(WMAC_S_ACK), g2;   rts;
+    st S(WMAC_S_TAIL), g2;
+    nop;
+#else
+    st S(WMAC_S_RA0), g2;   rts;
+    st S(WMAC_S_RA1), g2;
+    st S(WMAC_S_TAIL), g2;
+#endif
+    .size _wmac_init, . - _wmac_init
+#endif
+
+// ---------------------------------------------------------------------------------------------
+// void wmac_hdr(const uint32_t *w /* a0 */): PSDU octets 0..11
+    .global _wmac_hdr
+    .type _wmac_hdr, @function
+// FF |= HDR (| TOME); the response is armed for a frame not seen before (FF had neither HDR nor IGN)
+// that is to us, data or management (FC bit 2 clear: an ACK) or an RTS (FC = 0x00B4, no flags: a CTS),
+// with the responder on, TX armed and a store staged.  Both share everything (rate rule, SIFS,
+// verdict, TA = staged RA); ARM's w3 carries the frame's FC | Duration, from which the station
+// builds the response (ACK: FC 0xD4, Duration 0; CTS: FC 0xC4, Duration - SIFS - CTS airtime).
+// Clobbers g0..g7; wmac_end calls it with its own a0.
+_wmac_hdr:
+    ldS g0, [a0+0];
+    ldS g1, [a0+2];
+    ldS g2, [a0+4];
+    ld g4, S(WMAC_S_FF);
+    ld g5, C(WMAC_C_OWN0);
+    ld g6, C(WMAC_C_OWN1);
+    ld g7, C(WMAC_C_FLAGS);
+    ld g3, S(WMAC_S_ARMED);
+    xor g1, g1, g5;
+    xor g2, g2, g6;
+    sl g2, g2, 16;
+    or g1, g1, g2;                  // 0: addr1 == own MAC
+    mv g5, g4;
+    and g5, 5;                      // FF_HDR | FF_IGN: seen before
+    cmp g1, 0;
+    mv g6, 2;
+    bset g4, g4, 0;                 // FF |= HDR
+    or.eq g4, g4, g6;               // to us: FF |= TOME
+    sr g7, g7, 1;                   // FLAG_ACK at bit 0
+    st S(WMAC_S_FF), g4;
+    and g3, g3, g7;
+    btst g0, 2;                     // FC bit 2: a control frame
+    mv g2, 0xB4;
+    xor g2, g2, g0;
+    sl g2, g2, 16;                  // 0: FC = 0x00B4, an RTS (no flags: the CTS is built as the RTS's word 0 + a constant)
+    mv g7, 0;
+    mv.eq g2, g7;                   // data / management: any subtype
+// (WIFI_HT_BAR, docs/BAR.md) a BlockAckReq, FC = 0x0084 (no flags), is armed like an RTS: the station answers it with
+// the compressed Block Ack (kernels/wifi_sta h_arm, ba_fin); 0x84 ^ 0xB4 = 0x30 is its signature in g2
+#if WIFI_HT_BAR
+    cmp g2, 0x30 << 16;
+#endif
+    or g1, g1, g5;
+#if WIFI_HT_BAR
+    mv.eq g2, g7;                   // a BlockAckReq
+#endif
+    or g1, g1, g2;                  // 0: to us, not seen before, and data / management or an RTS (or a BAR)
+    ld g5, RA0;
+    ld g6, RA1;
+    cmp g1, 0;
+    ld g2, S(WMAC_S_FR);
+    mv.ne g3, g7;                   // no
+    or g5, g5, g6;
+    cmp g5, 0;
+    ld g1, C(WMAC_C_BASIC);
+    mv.eq g3, g7;                   // no store staged
+    btst g3, 0;
+    mv g4, 2;
+#if WMAC_M4MAP
+    jmp.eq ret;
+    sl g4, g2, 1;                   // 2 rate
+    ld g6, S(WMAC_S_FE);
+// arm: the response variant from the M4's control-response map (2 bits per rate index), ACK start = FE + SIFS
+    sl g4, g1, g4;                  // rate r's entry (bits 31 - 2r .. 30 - 2r of the map) to bits 31..30 (the draft's
+    sr g4, g4, 30;                  //  'sr; and g4, 3' was andS, which keeps bits 31..16: wrong for the DSSS rates)
+    cmp g2, WMAC_RATE_DSSS_N;
+    nop;
+    mv g1, g6;
+    add g1, WMAC_SIFS_OFDM;
+#else
+    jmp.eq ret;
+    sl g4, g4, g2;                  // 2 << rate
+    sub g4, 1;
+// arm: store index by the control-response rule, ACK start = FE + SIFS (+ signal extension)
+    and g4, g4, g1;                 // basic rates <= rate
+    ld g6, S(WMAC_S_FE);
+    and g4, 0xFF0;                  // OFDM ones
+    cmp g4, 0;
+    mv g5, 1;
+    sl g5, g5, g2;
+    mv.eq g4, g5;                   // none: the frame's own rate (mandatory-rate fallback)
+    ff1 g4, g4;                     // highest: 4..11
+    sub g4, 4;
+    sr g4, g4, 1;                   // 6/9 -> 0, 12/18 -> 1, 24/36 -> 2, 48/54 -> 3
+    mv g5, 2;
+    cmp g4, g5;
+    mv g7, 3;
+    mv.hi g4, g5;
+    cmp g2, WMAC_RATE_DSSS_N;
+    mv g1, g6;
+    mv.lo g4, g7;                   // DSSS: the DSSS 1 Mbit/s ACK
+    add g1, WMAC_SIFS_OFDM;
+#endif
+    mv g5, g6;
+    add g5, WMAC_SIFS_DSSS;
+    mv.lo g1, g5;
+    mv g2, g6;                      // w2 = frame end
+    mv g5, 1;
+    mv g3, g0;                      // w3 = the frame's PSDU word 0 (FC | Duration): an RTS is answered with a CTS
+#ifdef WMAC_ACT
+    st S(WMAC_S_ACK), g5;
+    mv g0, g4;                      // (the store index)
+#else
+    sl g0, g4, 8;
+    st S(WMAC_S_ACK), g5;
+    add g0, WMAC_A_ARM;
+#endif
+    jmp ACT_ARM;                    // ARM | idx << 8, ACK start, frame end, FC | Duration
+    st S(WMAC_S_ACKIDX), g4;
+    st S(WMAC_S_ACKAT), g1;
+    .size _wmac_hdr, . - _wmac_hdr
+
+// ---------------------------------------------------------------------------------------------
+// void wmac_end(uint32_t ok /* g0 */, uint32_t level /* g1 */, const uint32_t *w /* a0 */)
+    .global _wmac_end
+    .type _wmac_end, @function
+_wmac_end:
+    mv g2, a0;
+    st S(WMAC_S_OK), g0;
+    jsr _wmac_hdr;                  // the header first, if it did not come separately (no-op
+    st S(WMAC_S_LVL), g1;           // for a frame already seen or ignored)
+    st S(WMAC_S_W), g2;
+    ld g6, S(WMAC_S_W);             // (ok, level, w again: the station's ARM handler clobbers every register)
+    ld g0, RA0;
+    ld g1, RA1;
+    ld g4, S(WMAC_S_FF);
+    mv a0, g6;
+    ld g5, S(WMAC_S_ACK);
+    ld g7, S(WMAC_S_OK);            // ok
+    ldS g2, [a0+4];
+    ldS g3, [a0+6];
+    sl g1, g1, 16;
+    sr g1, g1, 16;
+    sr g2, g2, 16;
+    sl g6, g3, 16;
+    or g2, g2, g6;                  // TA octets 0..3
+    sr g3, g3, 16;                  // TA octets 4..5
+    xor g2, g2, g0;
+    xor g3, g3, g1;
+    or g2, g2, g3;                  // != 0: TA is not the staged RA
+    mv g6, 0;
+    cmp g2, 0;
+    mv g3, WMAC_X_TA;
+    mv.ne g6, g3;
+    cmp g7, 0;
+    mv g3, WMAC_X_FCS;
+    mv.eq g6, g3;                   // FCS bad wins
+    btst g4, 2;                     // FF_IGN: nothing at all
+    bset g1, g4, 2;                 // FF |= IGN
+    mv g3, 0;
+    mv.ne g5, g3;                   // ignored: as if not armed
+    st S(WMAC_S_FF), g1;
+    cmp g5, 0;
+    ld g2, S(WMAC_S_ACKIDX);        // (resolve's g2, g1)
+    jmp.ne resolve;                 // armed: GO (g6 = 0) or CANCEL(reason), nothing else follows
+    ld g1, S(WMAC_S_ACKAT);
+// FCS ok, not to us: NAV = later(TFREE, FE + 20 Duration) (Duration bit 15 clear: microseconds)
+// FCS ok, to us: an ACK frame (FC octet 0 = 0xD4) while waiting for ours -> status ACK
+    ldS g0, [a0+0];
+    ld g2, S(WMAC_S_FE);
+    ld g3, S(WMAC_S_TFREE);
+    ld g5, S(WMAC_S_ST);
+    btst g4, 2;
+    mv g1, g0;
+    sr g1, g1, 16;                  // Duration
+    mpy g1, 20;
+    mv g6, 0;
+    mv.ne g7, g6;                   // ignored: as if FCS bad
+    mv g6, g3;
+    add g1, g1, g2;                 // FE + 20 Duration
+    cmp g3, g1;
+    cmp g0, 0;                      // w0 bit 31 = Duration bit 15
+    mv.mi g6, g1;                   // later(TFREE, ..)
+    mv.mi g6, g3;
+    cmp g7, 0;
+    mv g2, 0;
+    mv.eq g6, g3;                   // FCS bad: no NAV
+    mv g1, 1;
+    mv.eq g1, g2;                   // FCS bad: no ACK-wait
+    btst g4, 1;                     // FF_TOME
+    sl g0, g0, 24;
+    mv.ne g6, g3;                   // to us: no NAV
+    mv.eq g1, g2;                   // not to us: no ACK-wait
+    sr g0, g0, 24;                  // FC octet 0
+#if WSTA_ATX
+    and g0, 0xBF;                   // 0xD4 ACK and 0x94 Block Ack alike (bit 6: the subtype's low bit)
+    cmp g0, 0x94;
+#else
+    cmp g0, 0xD4;
+#endif
+    cmp g5, 4;
+    mv.ne g1, g2;                   // not an ACK frame
+    mv.ne g1, g2;                   // not waiting for one
+    cmp g1, 0;
+    st S(WMAC_S_TFREE), g6;
+    jmp.ne status;
+    ld g3, S(WMAC_S_LVL);           // level
+    mv g6, WMAC_S_ACKED;
+ret:                                // the shared return (its delay slots are harmless)
+    rts;
+    nop;
+    nop;
+    .size _wmac_end, . - _wmac_end

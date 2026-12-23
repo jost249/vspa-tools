@@ -1,0 +1,40 @@
+// Rule tests for the taken edge of a jump (Timing/Trace.lean takenTraces): the distance on the taken
+// path is what counts at the target, whatever the text between shows.
+    .section .text
+    .global _t
+_t:
+    mv g0, 7;
+    mv g1, 1;
+    cmp g0, g1;
+    nop;
+    nop;
+    nop;
+    div g5, g0, g1;
+    jmp.ne L1;
+    nop;
+    nop;
+    nop;
+    nop;
+    nop;
+L1: add g6, g5, g3;                         // expect T17-mpy-div-use:error
+    div g5, g0, g1;
+    nop;
+    nop;
+    nop;
+    jmp.ne L2;
+    nop;
+    nop;
+    nop;
+L2: add g6, g5, g3;
+    div g5, g0, g1;
+    jmp L3;
+    nop;
+    nop;
+L4: add g6, g5, g3;
+    rts;
+    nop;
+    nop;
+L3: nop;
+    jmp L4;
+    nop;
+    nop;
