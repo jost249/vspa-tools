@@ -29,11 +29,11 @@ do it on purpose (software pipelining), so the default stays a warning. `--error
 
 | Rule | Why strict | Evidence |
 |---|---|---|
-| T5-wr-prec, T16-nco-s1 | A compiler means the format or the operand its source order shows; hand code may use the difference on purpose (vspa-lib `matrix_bmult_asm.sx`: four `wr` after a `set.prec` single → half) | ISS `vprec.sx`, `quirk.sx` |
+| T5-wr-prec, T16-nco-s1 | A compiler means the format or the operand its source order shows; hand code may use the difference on purpose | ISS `vprec.sx`, `quirk.sx` |
 | T3-scalar-ld-data | The vector load's data is gone, so no code can mean it. Only a warning by default because the machine models it and the chip does the same | ISS probe 2026-12-22, one board 2026-12-23 |
 | T17-vincr-twice | One of the two sets is dead, so generated code has it by mistake | ISS 2026-12-22 |
-| T19-vra-unknown | Generated code must not depend on ranges left by a caller or a callee | corpus scan 2026-12-22: 89 of the 90 functions that set a range return with it active; the callee clears (80 of 90 start with `clr.VRA`) |
-| T12-lds-use | A read 1–3 bundles after a scalar `ld` sees the old value | ISS (oracle WAW/read probes 2026-12-21/22); llvm: an empty inline asm counted as a bundle gave a real ISS miscompile in rlnc_i that the default mode only warned about |
+| T19-vra-unknown | Generated code must not depend on ranges left by a caller or a callee | a caller may leave them active, so the callee clears (`clr.VRA`) |
+| T12-lds-use | A read 1–3 bundles after a scalar `ld` sees the old value | ISS (oracle WAW/read probes 2026-12-21/22) |
 
 Rule tests: `tests/timing/rules/vra_strict.sx`, `tests/timing/rules/lds_strict.sx` (`// vspa-check-args: --strict`, `expect
 RULE:error`) and `lds_default.sx`.
@@ -112,7 +112,7 @@ at K+5 and later with idle bundles in between, so V persists. SAU results (`rcp`
 | ID | Sev | Checker | Limits |
 |---|---|---|---|
 | T2-wr-before-first-op | warning | A wr with no AU op ≥ 4 bundles back (clean trace). `clr.au` counts as an op here (a wr 4 bundles later writes +0, as in the machine model). | Prolog junk. |
-| T2-wr-dup | warning | Two wr of the **same** mnemonic catch the same op; not reported when that op is `clr.au` (zeroing several registers, e.g. wifi `wds_au.sx`). | Writing one result twice can be deliberate (sigcond ddc8x:192). |
+| T2-wr-dup | warning | Two wr of the **same** mnemonic catch the same op; not reported when that op is `clr.au` (zeroing several registers, e.g. wifi `wds_au.sx`). | Writing one result twice can be deliberate. |
 | T2-wr-partial | warning | A wr catches an op that the next bundle continues with `rmac` / `cmac` / `mafac`: it writes a partial sum. | The timing is an ISS measurement. The severity is a judgement (rarely a deliberate intermediate): no public kernel here has the pattern. |
 | T2-sau-wr | warning | `wr.fn` not exactly 2 bundles after an SAU op, or with no SAU op before it. `nco` counts as an SAU op; its result stays until the next one (🧪 ISS, `oracle/probe_nco.py`: `wr.fn` at +2, +3, +4 all see it), so a `wr.fn` ≥ 2 bundles after an `nco` with no newer SAU op is not flagged. | For `rcp`/`rrt`/`srt`/`padd` the latency comes only from the ISA text, and whether their result persists is unverified. |
 | T2-op-no-wr | info | The op's result is replaced before any wr catches it. | Normal inside accumulation chains. |
@@ -163,7 +163,7 @@ The machine semantics (docs/MACHINE.md) models these rules.
 
 | ID | Sev | Checker | Limits |
 |---|---|---|---|
-| T5-prec-same-bundle | info | `set.prec` beside an rd: that rd reads with the old precision. | Info only. NXP code does this deliberately (52 hits in the corpus): the rd belongs to the previous op. |
+| T5-prec-same-bundle | info | `set.prec` beside an rd: that rd reads with the old precision. | Info only. It can be deliberate: the rd belongs to the previous op. |
 | T5-wr-prec | warning (error with `--strict`) | A `wr` more than 6 bundles after its op's rd, with a `set.prec` between the rd and 7 bundles before the wr that changes Vprec: the wr writes in the new format. | On the unrolled traces; only with a known Vprec before the rd. |
 
 ### T6–T8 — pointers (ISS-measured; ISA 03d)
@@ -175,8 +175,8 @@ tracked, and unknown values make the pointer unknown.
 | ID | Sev | Checker | Limits |
 |---|---|---|---|
 | T6-vraptr-same-bundle | info | An rd / wr in the bundle that sets its pointer uses the old pointer. | Very common and usually intended. |
-| T7-wr-st | warning | A st of register Rn (rSt) in the same bundle as a wr into Rn (rV): the st stores the old contents. | Deliberate in matrix_bmult, sigcond, fftDIT128, zf_equalizer (store the previous result). |
-| T8-ld-rd-same-bundle | info | An rd of Rn in the same bundle as a commit into Rn sees the old value. | Other notes say the opposite; info only. Unaligned pointers over-approximate to 2 registers. Sliding windows do this on purpose (186 hits in the corpus). |
+| T7-wr-st | warning | A st of register Rn (rSt) in the same bundle as a wr into Rn (rV): the st stores the old contents. | Can be deliberate (store the previous result). |
+| T8-ld-rd-same-bundle | info | An rd of Rn in the same bundle as a commit into Rn sees the old value. | Unaligned pointers over-approximate to 2 registers. Sliding windows do this on purpose. |
 
 ### T9 — hardware loops (ISA 03g §4.17)
 
@@ -229,7 +229,7 @@ Statement: a jump has 2 delay slots that always execute.
 
 | ID | Sev | Statement / evidence | Checker | Limits |
 |---|---|---|---|---|
-| T19-vra-unknown | warning (error with `--strict`) | A port's ranges (`set.VRArange1/2`) are unknown at function entry and after a `jsr`: callers leave them active. Corpus scan 2026-12-22 (159 preprocessed files, 511 functions): 89 of the 90 functions that set a range return (or call) with it active, 80 of the 90 start with `clr.VRA`, and no caller relies on a range across a call. A stale range moves the pointer only when it reaches the stale wrap address. | Forward over the trace: a step through a port (`rd Sx`; `wr`, `fill`, `mv.* [rV]` for rV; vector stores for rSt) before `clr.VRA` or both `set.VRArange1` and `set.VRArange2` of that port, counted from a clean entry or a `jsr` barrier. One report per port and segment. | Code reached only by a jump (a leading barrier) is not checked. Hand-written corpus: several functions (stale ranges after an FFT call). |
+| T19-vra-unknown | warning (error with `--strict`) | A port's ranges (`set.VRArange1/2`) are unknown at function entry and after a `jsr`: callers may leave them active. A stale range moves the pointer only when it reaches the stale wrap address. | Forward over the trace: a step through a port (`rd Sx`; `wr`, `fill`, `mv.* [rV]` for rV; vector stores for rSt) before `clr.VRA` or both `set.VRArange1` and `set.VRArange2` of that port, counted from a clean entry or a `jsr` barrier. One report per port and segment. | Code reached only by a jump (a leading barrier) is not checked. |
 | T19-vra-range2 | error | A step through a port with range 2 set while range 1 is `0, 0` traps the ISS (rc=1) at the first such access, also before the pointer reaches wrap 2; setting it without an access does not (🧪 ISS 2026-12-22, `tests/machine/vspa/vrange2.sx`). The machine stops there too. | The same forward pass, where both ranges are known. | Silicon not checked. |
 | F1-fecu-command | error; warning if only rules without evidence of harm are broken; info for a part of a block; warning for a decode that is right on the ISS and unseen on a chip, or where the ISS and the chip differ | A write to the FECU's `CTRL` with register contents that the FECU model does not accept, by the rules of `Fecu/Config.lean` (docs/FECU.md; each has its evidence there: ISS 2026-12-23, or one board). | Constants from `mv gX, #` and `mvip` on the unrolled traces (`Timing/Fecu.lean`). Test: `rules/fecu_command.sx`. | Needs `CONFIG` as a constant. A register with an unknown content leaves the rules open that look at it. Constants from memory (a C struct) are not known. |
 

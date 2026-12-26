@@ -1,0 +1,48 @@
+// A filter with 16 real taps for complex samples, half_fixed:
+//   y[j] = h[0] * x[j] + h[1] * x[j + 1] + ... + h[15] * x[j + 15]     for the 32n samples of y
+//
+//   void own_fir16(cfixed16 *y, const cfixed16 *x, const fixed16 *h, unsigned n)
+//
+// 17 bundles for a line of y, one for each tap and one to load the window. All buffers start at a
+// line, n >= 1. It loads one line of x more than the taps reach, and does not use it.
+//
+// R0 and R1 are a window of two lines of x, and `ror` moves it by one sample. Tap k of a line of y:
+// `rd` in bundle k, rmad (the first) or rmac in bundle k + 2; `wr` in bundle 21, which is bundle 4
+// of the next line. The outer loop starts with tap 13.
+    .section .text
+    .global _own_fir16
+    .type _own_fir16, @function
+_own_fir16:
+    clr.VRA;
+    set.VRAptr rS0, 128; set.VRAincr rS0, 1;
+    ld.laddr [a2]+0; set.VRAptr rV, 192;
+    ld.laddr [a1]+1; set.VRAptr rSt, 3;
+    ld.laddr [a1]+1; set.prec half_fixed, half_fixed, half_fixed, single, half_fixed;
+    ld.normal R2; set.Smode S0hword, S1straight, S2zeros;
+    ld.normal R0; set.rot R0R1r2;
+    ld.normal R1;
+    rd S0; rd S1; rd S2; ror;
+    rd S0; rd S1; ror; set.loop 7, 1;
+    rd S0; rd S1; ror; rmad;
+    rd S0; rd S1; ror; rmac;
+    rd S0; rd S1; ror; rmac; loop_begin; loop_end;
+    rd S0; rd S1; ror; rmac; set.loop g0, 14;
+    rd S0; rd S1; ror; rmac;
+    ld.laddr [a1]+1; rd S0; rd S1; ror; rmac; loop_begin;
+    rd S0; rd S1; ror; rmac;
+    rd S0; rd S1; ld.normal R0; rmac;
+    ld.normal R1; rmac; set.VRAptr rS0, 128;
+    rd S0; rd S1; ror; rmac;
+    rd S0; rd S1; ror; set.loop 4, 1;
+    rd S0; rd S1; ror; rmad;
+    rd S0; rd S1; ror; rmac;
+    rd S0; rd S1; ror; rmac; wr.straight;
+    rd S0; rd S1; ror; rmac; st.laddr [a0]+1;
+    rd S0; rd S1; ror; rmac; loop_begin; loop_end;
+    rd S0; rd S1; ror; rmac;
+    rd S0; rd S1; ror; rmac;
+    rd S0; rd S1; ror; rmac; loop_end;
+    rts;
+    nop;
+    nop;
+    .size _own_fir16, . - _own_fir16

@@ -96,6 +96,11 @@ Within a family-local code an op has *opcode bits* plus one field per written op
 * **`nop`** is dropped from a bundle; an all-`nop` bundle is a lone S `nop` (HW candidate);
   `nop; loop_end` and similar bundles of markers only are an empty F1 word.
 * **Leading `fnop`**: the bundle keeps only its Z/X ops; vector ops after it are dropped.
+* **What doesn't go together** is an error in `vspa-as` since 2026-12-25 (`VspaModel/Pack/Legal.lean`): before, `mv a2, 5; fnop` lost its `fnop`,
+  `fnop; mv a2, 5` its `mv`, and two ops with one V sub-field were or-ed. vspa2-as refuses these too. It takes three kinds that `vspa-as` refuses:
+  `fnop` before a V op, which it drops without a word (`fnop; wr.fftn`), `swbreak` twice, and `ld Rn` beside `clr` or another `ld.*` (`clr R0; ld R0`).
+  NXP's assembler has a word for the last kind (we haven't asked a chip whether it runs), and this version refuses it because our table lacks the second encoding of `ld Rn`, outside the V slot: 23 of the pairs tried,
+  `ld Rn` beside `clr Rn` or another `ld.*`, in either order. Written on two lines they assemble.
 * **Pseudo ops**: VCPU `loop_end` has no bits (its encoding is all zero in V).
 * **HW pairing**: two consecutive bundles that each consist of one op with an S encoding share
   one HW word (first in the low half), **unless** the second carries a label; either contains a
@@ -134,7 +139,9 @@ Files:
   classes, keyword lists. Forms with the same family, opcode bits and field positions share one
   record (e.g. `add`/`addS` spellings of one encoding).
 * `VspaModel/Encode/Bits.lean` — `scatter`/`gather` of a field and `gather_scatter_or`.
-* `VspaModel/Encode/Record.lean` — encoder, decoder and their theorems:
+* `VspaModel/Encode/Record.lean` — encoder, decoder and the theorems for any well-formed list of records.
+* `VspaModel/Encode/RecordTable.lean` — the theorems for our description. Checking it takes up to 4 GB of memory, so the assembler does not import this module:
+  `lake build vspa-as` alone does **not** check these theorems. `lake build VspaModel.Encode.RecordTable` does. The module also fixes the axioms they use:
   * `decode_sound : decode fam w = some i → encode i = some (fam, w)`;
   * `decode_complete`: every encodable instruction decodes to an instruction with the same code;
   * `decode_encode : i.enc ∈ canonicalRecords → encode i = some (fam, w) → decode fam w = some i`.

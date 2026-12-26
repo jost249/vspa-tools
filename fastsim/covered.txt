@@ -1,0 +1,1086 @@
+# The paths of the translator that random programs went through with the same results as on the ISS (bench/random_*.py --covered).
+# A path is a form with a kind of operands, a mode or a way of the control flow, not every combination of them.
+abs g g
+add a a a
+add a a imm
+add a imm
+add a sp imm
+add g g g
+add g g imm
+add g imm
+add g sp g
+add g sp imm
+add sp g imm
+add sp imm
+add sp sp imm
+add.cc g g g
+add.cc g g imm
+add.cc g sp imm
+add.cc sp sp imm
+add.cs g g g
+add.cs g g imm
+add.cs g sp imm
+add.cs sp sp imm
+add.eq g g g
+add.eq g g imm
+add.eq g sp imm
+add.eq sp sp imm
+add.ge g g g
+add.ge g g imm
+add.ge g sp imm
+add.ge sp sp imm
+add.gt g g g
+add.gt g g imm
+add.gt g sp imm
+add.gt sp sp imm
+add.hi g g g
+add.hi g g imm
+add.hi g sp imm
+add.hi sp sp imm
+add.le g g g
+add.le g g imm
+add.le g sp imm
+add.le sp sp imm
+add.ls g g g
+add.ls g g imm
+add.ls g sp imm
+add.ls sp sp imm
+add.lt g g g
+add.lt g g imm
+add.lt g sp imm
+add.lt sp sp imm
+add.mi g g g
+add.mi g g imm
+add.mi g sp imm
+add.mi sp sp imm
+add.ne g g g
+add.ne g g imm
+add.ne g sp imm
+add.ne sp sp imm
+add.pl g g g
+add.pl g g imm
+add.pl g sp imm
+add.pl sp sp imm
+add.ucc g g g
+add.ucc g g imm
+add.ucc g imm
+add.ucc.cc g g g
+add.ucc.cc g g imm
+add.ucc.cs g g g
+add.ucc.cs g g imm
+add.ucc.eq g g g
+add.ucc.eq g g imm
+add.ucc.ge g g g
+add.ucc.ge g g imm
+add.ucc.gt g g g
+add.ucc.gt g g imm
+add.ucc.hi g g g
+add.ucc.hi g g imm
+add.ucc.le g g g
+add.ucc.le g g imm
+add.ucc.ls g g g
+add.ucc.ls g g imm
+add.ucc.lt g g g
+add.ucc.lt g g imm
+add.ucc.mi g g g
+add.ucc.mi g g imm
+add.ucc.ne g g g
+add.ucc.ne g g imm
+add.ucc.pl g g g
+add.ucc.pl g g imm
+add.ucc.vc g g g
+add.ucc.vc g g imm
+add.ucc.vs g g g
+add.ucc.vs g g imm
+add.vc g g g
+add.vc g g imm
+add.vc g sp imm
+add.vc sp sp imm
+add.vs g g g
+add.vs g g imm
+add.vs g sp imm
+add.vs sp sp imm
+and g g g
+and g g imm
+and g imm
+and g sp imm
+and.cc g g g
+and.cc g g imm
+and.cs g g g
+and.cs g g imm
+and.eq g g g
+and.eq g g imm
+and.ge g g g
+and.ge g g imm
+and.gt g g g
+and.gt g g imm
+and.hi g g g
+and.hi g g imm
+and.le g g g
+and.le g g imm
+and.ls g g g
+and.ls g g imm
+and.lt g g g
+and.lt g g imm
+and.mi g g g
+and.mi g g imm
+and.ne g g g
+and.ne g g imm
+and.pl g g g
+and.pl g g imm
+and.vc g g g
+and.vc g g imm
+and.vs g g g
+and.vs g g imm
+and.z g imm
+bclr g g g
+bclr g g imm
+bset g g imm
+btst g imm
+clr R
+clr.au
+clr.vra
+cmac
+cmad
+cmp a imm
+cmp g g
+cmp g imm
+cmp g sp
+cmp sp g
+cmp sp imm
+cmp.eq g g
+cmp.ne g g
+cmp.ne g imm
+div g g g
+div g imm
+div.cc g g g
+div.cs g g g
+div.eq g g g
+div.ge g g g
+div.gt g g g
+div.hi g g g
+div.le g g g
+div.ls g g g
+div.lt g g g
+div.mi g g g
+div.ne g g g
+div.pl g g g
+div.s g g g
+div.s.cc g g g
+div.s.cs g g g
+div.s.eq g g g
+div.s.ge g g g
+div.s.gt g g g
+div.s.hi g g g
+div.s.le g g g
+div.s.ls g g g
+div.s.lt g g g
+div.s.mi g g g
+div.s.ne g g g
+div.s.pl g g g
+div.s.vc g g g
+div.s.vs g g g
+div.vc g g g
+div.vs g g g
+div.z g imm
+done
+ff1 g g
+fill.d
+fill.h
+fill.q
+fill.w
+jmp g
+jmp imm
+jmp to an address that was put into the register
+jmp.cc imm
+jmp.cs imm
+jmp.eq imm
+jmp.ge imm
+jmp.gt imm
+jmp.hi imm
+jmp.le imm
+jmp.ls imm
+jmp.lt imm
+jmp.mi imm
+jmp.ne imm
+jmp.pl imm
+jmp.vc imm
+jmp.vs imm
+jsr g
+jsr imm
+jsr to an address that was put into the register
+jsr.cc imm
+jsr.cs imm
+jsr.eq imm
+jsr.ge imm
+jsr.gt imm
+jsr.hi imm
+jsr.le imm
+jsr.ls imm
+jsr.lt imm
+jsr.mi imm
+jsr.ne imm
+jsr.pl imm
+jsr.vc imm
+jsr.vs imm
+jsr:a unit of its own
+jsr:a unit of its own, the vector state of the caller forgotten
+jsr:a word skipped
+ld a [sp+imm]
+ld a [sp]
+ld g [a+a]
+ld g [a+g]
+ld g [a+imm]
+ld g [a-a]
+ld g [a-g]
+ld g [a]
+ld g [a]+a
+ld g [a]+g
+ld g [a]+imm
+ld g [a]-a
+ld g [a]-g
+ld g [g+imm]
+ld g [g]
+ld g [g]+imm
+ld g [sp+imm]
+ld g [sp]
+ld g imm
+ld line step
+ld.h2h
+ld.h2l
+ld.h2l_l2h
+ld.l2h
+ld.l2h_h2l
+ld.l2l
+ld.r
+ld.r of what is not known
+ld.u g [a+a]
+ld.u g [a+g]
+ld.u g [a]
+ld.u g [sp]
+ld.u.x2 g [a+a]
+ld.u.x2 g [a+g]
+ld.u.x2 g [a-a]
+ld.u.x2 g [a-g]
+ld.x2 g [a+a]
+ld.x2 g [a+g]
+ld.x2 g [a-a]
+ld.x2 g [a-g]
+ld.x2 g [a]+a
+ld.x2 g [a]+g
+ld.x2 g [a]-a
+ld.x2 g [a]-g
+ldh g [a+a]
+ldh g [a+g]
+ldh g [a+imm]
+ldh g [a-a]
+ldh g [a-g]
+ldh g [a]
+ldh g [a]+a
+ldh g [a]+g
+ldh g [a]+imm
+ldh g [a]-a
+ldh g [a]-g
+ldh g [g+imm]
+ldh g [g]
+ldh g [g]+imm
+ldh g [sp+imm]
+ldh g [sp]
+ldh g imm
+ldh.s g [a+a]
+ldh.s g [a+g]
+ldh.s g [a+imm]
+ldh.s g [a-a]
+ldh.s g [a-g]
+ldh.s g [a]
+ldh.s g [a]+a
+ldh.s g [a]+g
+ldh.s g [a]+imm
+ldh.s g [a]-a
+ldh.s g [a]-g
+ldh.s g [g+imm]
+ldh.s g [g]
+ldh.s g [g]+imm
+ldh.s g [sp+imm]
+ldh.s g [sp]
+ldm a a a a [sp+imm]
+ldm a a a a a [sp+imm]
+ldm g a a a [sp+imm]
+ldm g a a a a [sp+imm]
+ldm g g a a [sp+imm]
+ldm g g a a a [sp+imm]
+ldm g g g a [sp+imm]
+ldm g g g a a [sp+imm]
+ldm g g g g [sp]
+ldm g g g g a [sp+imm]
+loop
+loop:nested
+loop:nested three deep or more
+loop:through a call
+mads
+maf
+mod g g g
+mod g imm
+mod.cc g g g
+mod.cs g g g
+mod.eq g g g
+mod.ge g g g
+mod.gt g g g
+mod.hi g g g
+mod.le g g g
+mod.ls g g g
+mod.lt g g g
+mod.mi g g g
+mod.ne g g g
+mod.pl g g g
+mod.s g g g
+mod.s.cc g g g
+mod.s.cs g g g
+mod.s.eq g g g
+mod.s.ge g g g
+mod.s.gt g g g
+mod.s.hi g g g
+mod.s.le g g g
+mod.s.ls g g g
+mod.s.lt g g g
+mod.s.mi g g g
+mod.s.ne g g g
+mod.s.pl g g g
+mod.s.vc g g g
+mod.s.vs g g g
+mod.vc g g g
+mod.vs g g g
+mod.z g imm
+mpy g g g
+mpy g g imm
+mpy g imm
+mpy.cc g g g
+mpy.cc g g imm
+mpy.cs g g g
+mpy.cs g g imm
+mpy.eq g g g
+mpy.eq g g imm
+mpy.ge g g g
+mpy.ge g g imm
+mpy.gt g g g
+mpy.gt g g imm
+mpy.hi g g g
+mpy.hi g g imm
+mpy.le g g g
+mpy.le g g imm
+mpy.ls g g g
+mpy.ls g g imm
+mpy.lt g g g
+mpy.lt g g imm
+mpy.mi g g g
+mpy.mi g g imm
+mpy.ne g g g
+mpy.ne g g imm
+mpy.pl g g g
+mpy.pl g g imm
+mpy.s g g g
+mpy.s.cc g g g
+mpy.s.cs g g g
+mpy.s.eq g g g
+mpy.s.ge g g g
+mpy.s.gt g g g
+mpy.s.hi g g g
+mpy.s.le g g g
+mpy.s.ls g g g
+mpy.s.lt g g g
+mpy.s.mi g g g
+mpy.s.ne g g g
+mpy.s.pl g g g
+mpy.s.vc g g g
+mpy.s.vs g g g
+mpy.vc g g g
+mpy.vc g g imm
+mpy.vs g g g
+mpy.vs g g imm
+mv R,R
+mv a a
+mv a g
+mv a imm
+mv a sp
+mv g a
+mv g g
+mv g imm
+mv g sp
+mv sp g
+mv sp imm
+mv.cc g g
+mv.cc g imm
+mv.cc g sp
+mv.cc sp g
+mv.cs g g
+mv.cs g imm
+mv.cs g sp
+mv.cs sp g
+mv.d
+mv.eq g g
+mv.eq g imm
+mv.eq g sp
+mv.eq sp g
+mv.ge g g
+mv.ge g imm
+mv.ge g sp
+mv.ge sp g
+mv.gt g g
+mv.gt g imm
+mv.gt g sp
+mv.gt sp g
+mv.h
+mv.hi g g
+mv.hi g imm
+mv.hi g sp
+mv.hi sp g
+mv.le g g
+mv.le g imm
+mv.le g sp
+mv.le sp g
+mv.ls g g
+mv.ls g imm
+mv.ls g sp
+mv.ls sp g
+mv.lt g g
+mv.lt g imm
+mv.lt g sp
+mv.lt sp g
+mv.mi g g
+mv.mi g imm
+mv.mi g sp
+mv.mi sp g
+mv.ne g g
+mv.ne g imm
+mv.ne g sp
+mv.ne sp g
+mv.pl g g
+mv.pl g imm
+mv.pl g sp
+mv.pl sp g
+mv.q
+mv.vc g g
+mv.vc g imm
+mv.vc g sp
+mv.vc sp g
+mv.vs g g
+mv.vs g imm
+mv.vs g sp
+mv.vs sp g
+mv.w
+mvB.VRAptr rS0
+mvB.VRAptr rS1
+mvB.VRAptr rS2
+mvB.VRAptr rSt
+mvB.VRAptr rV
+mvh.s g g
+mvh.s.cc g g
+mvh.s.cs g g
+mvh.s.eq g g
+mvh.s.ge g g
+mvh.s.gt g g
+mvh.s.hi g g
+mvh.s.le g g
+mvh.s.ls g g
+mvh.s.lt g g
+mvh.s.mi g g
+mvh.s.ne g g
+mvh.s.pl g g
+mvh.s.vc g g
+mvh.s.vs g g
+mvip g imm
+mvip g imm imm
+mvip imm g
+mvip imm g imm
+mvip read 0x2
+mvip read 0x26
+mvip read 0x27
+mvip write 0x2
+mvip write 0x26
+nop
+not g g
+not.cc g g
+not.cs g g
+not.eq g g
+not.ge g g
+not.gt g g
+not.hi g g
+not.le g g
+not.ls g g
+not.lt g g
+not.mi g g
+not.ne g g
+not.pl g g
+not.vc g g
+not.vs g g
+or g g g
+or g g imm
+or g imm
+or.cc g g g
+or.cc g g imm
+or.cs g g g
+or.cs g g imm
+or.eq g g g
+or.eq g g imm
+or.ge g g g
+or.ge g g imm
+or.gt g g g
+or.gt g g imm
+or.hi g g g
+or.hi g g imm
+or.le g g g
+or.le g g imm
+or.ls g g g
+or.ls g g imm
+or.lt g g g
+or.lt g g imm
+or.mi g g g
+or.mi g g imm
+or.ne g g g
+or.ne g g imm
+or.pl g g g
+or.pl g g imm
+or.vc g g g
+or.vc g g imm
+or.vs g g g
+or.vs g g imm
+popm g g g
+pushm g g g
+range 1
+range 2
+rd S0 cplx1 half
+rd S0 cplx1 half chs
+rd S0 cplx1 half conj
+rd S0 cplx1 half_fixed
+rd S0 cplx1 half_fixed chs
+rd S0 cplx1 half_fixed conj
+rd S0 cplx1 single
+rd S0 cplx1 single chs
+rd S0 cplx1 single conj
+rd S0 fft0 half
+rd S0 fft0 half_fixed
+rd S0 fft0 single
+rd S0 fft1 half
+rd S0 fft1 half_fixed
+rd S0 fft1 single
+rd S0 fft2 half
+rd S0 fft2 half_fixed
+rd S0 fft2 single
+rd S0 fft3 half
+rd S0 fft3 half_fixed
+rd S0 fft3 single
+rd S0 fft4 half
+rd S0 fft4 half_fixed
+rd S0 fft4 single
+rd S0 group2nc half
+rd S0 group2nc half_fixed
+rd S0 group2nc single
+rd S0 hlinecplx half
+rd S0 hlinecplx half conj
+rd S0 hlinecplx half_fixed
+rd S0 hlinecplx half_fixed conj
+rd S0 hlinecplx single
+rd S0 hlinecplx single conj
+rd S0 hword half
+rd S0 hword half conj
+rd S0 hword half_fixed
+rd S0 hword half_fixed conj
+rd S0 hword single
+rd S0 hword single conj
+rd S0 i1i1r1r1 half
+rd S0 i1i1r1r1 half conj
+rd S0 i1i1r1r1 half_fixed
+rd S0 i1i1r1r1 half_fixed conj
+rd S0 i1i1r1r1 single
+rd S0 i1i1r1r1 single conj
+rd S0 i1r1 half
+rd S0 i1r1 half conj
+rd S0 i1r1 half_fixed
+rd S0 i1r1 half_fixed conj
+rd S0 i1r1 single
+rd S0 i1r1 single conj
+rd S0 real1 half
+rd S0 real1 half chs
+rd S0 real1 half conj
+rd S0 real1 half_fixed
+rd S0 real1 half_fixed chs
+rd S0 real1 half_fixed conj
+rd S0 real1 single
+rd S0 real1 single chs
+rd S0 real1 single conj
+rd S0 straight half
+rd S0 straight half abs
+rd S0 straight half abs chs
+rd S0 straight half chs
+rd S0 straight half conj
+rd S0 straight half_fixed
+rd S0 straight half_fixed abs
+rd S0 straight half_fixed abs chs
+rd S0 straight half_fixed chs
+rd S0 straight half_fixed conj
+rd S0 straight single
+rd S0 straight single abs
+rd S0 straight single abs chs
+rd S0 straight single chs
+rd S0 straight single conj
+rd S0 word half
+rd S0 word half chs
+rd S0 word half conj
+rd S0 word half_fixed
+rd S0 word half_fixed chs
+rd S0 word half_fixed conj
+rd S0 word single
+rd S0 word single chs
+rd S0 word single conj
+rd S0 zeros half
+rd S0 zeros half_fixed
+rd S0 zeros single
+rd S1 cplx1 half
+rd S1 cplx1 half_fixed
+rd S1 cplx1 single
+rd S1 cplx_conj half
+rd S1 cplx_conj half_fixed
+rd S1 cplx_conj single
+rd S1 hlinecplx half
+rd S1 hlinecplx half_fixed
+rd S1 hlinecplx single
+rd S1 i2i1r2r1 half
+rd S1 i2i1r2r1 half_fixed
+rd S1 i2i1r2r1 single
+rd S1 interp2nc half
+rd S1 interp2nc half_fixed
+rd S1 interp2nc order 0
+rd S1 interp2nc order 1
+rd S1 interp2nc order 2
+rd S1 interp2nc order 3
+rd S1 interp2nc order 4
+rd S1 interp2nc order 5
+rd S1 interp2nc order 6
+rd S1 interp2nc single
+rd S1 interp2nr half
+rd S1 interp2nr half_fixed
+rd S1 interp2nr order 0
+rd S1 interp2nr order 1
+rd S1 interp2nr order 2
+rd S1 interp2nr order 3
+rd S1 interp2nr order 4
+rd S1 interp2nr order 5
+rd S1 interp2nr order 6
+rd S1 interp2nr single
+rd S1 r2c half
+rd S1 r2c half_fixed
+rd S1 r2c single
+rd S1 r2c_conj half
+rd S1 r2c_conj half_fixed
+rd S1 r2c_conj single
+rd S1 r2c_im0 half
+rd S1 r2c_im0 half_fixed
+rd S1 r2c_im0 single
+rd S1 r2c_re0 half
+rd S1 r2c_re0 half_fixed
+rd S1 r2c_re0 single
+rd S1 real1 half
+rd S1 real1 half_fixed
+rd S1 real1 single
+rd S1 real_conj half
+rd S1 real_conj half_fixed
+rd S1 real_conj single
+rd S1 straight half
+rd S1 straight half_fixed
+rd S1 straight single
+rd S2 cplx1 half
+rd S2 cplx1 half_fixed
+rd S2 cplx1 single
+rd S2 fft0 half
+rd S2 fft0 half_fixed
+rd S2 fft0 single
+rd S2 fft1 half
+rd S2 fft1 half_fixed
+rd S2 fft1 single
+rd S2 fft2 half
+rd S2 fft2 half_fixed
+rd S2 fft2 single
+rd S2 fft3 half
+rd S2 fft3 half_fixed
+rd S2 fft3 single
+rd S2 fft4 half
+rd S2 fft4 half_fixed
+rd S2 fft4 single
+rd S2 hlinecplx half
+rd S2 hlinecplx half_fixed
+rd S2 hlinecplx single
+rd S2 i1i2r1r2 half
+rd S2 i1i2r1r2 half_fixed
+rd S2 i1i2r1r2 single
+rd S2 i1r1 half
+rd S2 i1r1 half_fixed
+rd S2 i1r1 single
+rd S2 real1 half
+rd S2 real1 half_fixed
+rd S2 real1 single
+rd S2 straight half
+rd S2 straight half_fixed
+rd S2 straight single
+rd S2 zeros half
+rd S2 zeros half_fixed
+rd S2 zeros single
+rmac
+rmad
+rol r4l1
+rol r4l2
+rol r4l4
+rol r4l8
+rol r4r5l1
+rol r4r5l2
+rol r4r5l4
+rol r4r5l8
+rol r5l1
+rol r5l4
+rol r6l1
+rol r6l2
+rol r6l4
+rol r6l8
+rol r6r7l1
+rol r6r7l2
+rol r6r7l4
+rol r6r7l8
+rol r7l1
+ror r0r1r1
+ror r0r1r2
+ror r0r1r4
+ror r0r1r8
+ror r0r2
+ror r0r4
+ror r0r8
+ror r1r1
+ror r1r2
+ror r1r4
+ror r1r8
+ror r2r1
+ror r2r2
+ror r2r3r1
+ror r2r3r2
+ror r2r3r4
+ror r2r3r8
+ror r2r4
+ror r2r8
+ror r3r1
+ror r3r2
+ror r3r4
+ror r3r8
+rsub g imm
+rts
+set.br 0
+set.br 1
+set.br 2
+set.br 3
+set.br 4
+set.creg 15 0x0
+set.creg 15 0x1
+set.creg 15 0x2
+set.creg 15 0x3
+set.creg 15 0x4
+set.creg 15 0x5
+set.creg 15 0x6
+set.creg 15 0x7
+set.creg 15 0x8
+set.creg 15 0x9
+set.creg 15 0xa
+set.creg 15 0xb
+set.creg 15 0xc
+set.creg 15 0xd
+set.creg 15 0xe
+set.creg 15 0xf
+set.creg 22 0x0
+set.creg 24 0x0
+set.creg 24 0x1
+set.creg 24 0x2
+set.creg 24 0x3
+set.creg 24 0x4
+set.creg 24 0x5
+set.creg 24 0x6
+set.creg 4 0x0
+set.creg imm imm
+set.loop g imm
+set.loop imm imm
+set.rot
+set.vraincr
+set.vraptr
+set.vrarange1
+set.vrarange2
+sl g g g
+sl g g imm
+sl.cc g g g
+sl.cs g g g
+sl.eq g g g
+sl.ge g g g
+sl.gt g g g
+sl.hi g g g
+sl.le g g g
+sl.ls g g g
+sl.lt g g g
+sl.mi g g g
+sl.ne g g g
+sl.pl g g g
+sl.vc g g g
+sl.vs g g g
+sr g g g
+sr g g imm
+sr.cc g g g
+sr.cs g g g
+sr.eq g g g
+sr.ge g g g
+sr.gt g g g
+sr.hi g g g
+sr.le g g g
+sr.ls g g g
+sr.lt g g g
+sr.mi g g g
+sr.ne g g g
+sr.pl g g g
+sr.s g g g
+sr.s g g imm
+sr.s.cc g g g
+sr.s.cs g g g
+sr.s.eq g g g
+sr.s.ge g g g
+sr.s.gt g g g
+sr.s.hi g g g
+sr.s.le g g g
+sr.s.ls g g g
+sr.s.lt g g g
+sr.s.mi g g g
+sr.s.ne g g g
+sr.s.pl g g g
+sr.s.vc g g g
+sr.s.vs g g g
+sr.vc g g g
+sr.vs g g g
+st [a+a] g
+st [a+g] g
+st [a+imm] g
+st [a-a] g
+st [a-g] g
+st [a] g
+st [a]+a g
+st [a]+g g
+st [a]+imm g
+st [a]-a g
+st [a]-g g
+st [g+imm] g
+st [g] g
+st [g]+imm g
+st [sp+imm] a
+st [sp+imm] g
+st [sp] a
+st [sp] g
+st imm g
+st imm imm
+st line step
+st.u.x2 [a+a] g
+st.u.x2 [a+g] g
+st.u.x2 [a-a] g
+st.u.x2 [a-g] g
+st.w step
+st.w.br step
+st.x2 [a+a] g
+st.x2 [a+g] g
+st.x2 [a-a] g
+st.x2 [a-g] g
+st.x2 [a]+a g
+st.x2 [a]+g g
+st.x2 [a]-a g
+st.x2 [a]-g g
+sth [a+a] g
+sth [a+g] g
+sth [a+imm] g
+sth [a-a] g
+sth [a-g] g
+sth [a] g
+sth [a]+a g
+sth [a]+g g
+sth [a]+imm g
+sth [a]-a g
+sth [a]-g g
+sth [g+imm] g
+sth [g] g
+sth [g]+imm g
+sth [sp+imm] g
+sth [sp] g
+sth imm g
+stm [sp+imm] a a a a
+stm [sp+imm] a a a a a
+stm [sp+imm] g a a a
+stm [sp+imm] g a a a a
+stm [sp+imm] g g a a
+stm [sp+imm] g g a a a
+stm [sp+imm] g g g a
+stm [sp+imm] g g g a a
+stm [sp+imm] g g g g
+stm [sp+imm] g g g g a
+stm [sp+imm] g g g g g
+stm [sp] g a a a a
+sub a a a
+sub g g g
+sub g g imm
+sub g imm
+sub g sp imm
+sub sp imm
+sub.cc g g g
+sub.cc g g imm
+sub.cc g sp imm
+sub.cc sp sp imm
+sub.cs g g g
+sub.cs g g imm
+sub.cs g sp imm
+sub.cs sp sp imm
+sub.eq g g g
+sub.eq g g imm
+sub.eq g sp imm
+sub.eq sp sp imm
+sub.ge g g g
+sub.ge g g imm
+sub.ge g sp imm
+sub.ge sp sp imm
+sub.gt g g g
+sub.gt g g imm
+sub.gt g sp imm
+sub.gt sp sp imm
+sub.hi g g g
+sub.hi g g imm
+sub.hi g sp imm
+sub.hi sp sp imm
+sub.le g g g
+sub.le g g imm
+sub.le g sp imm
+sub.le sp sp imm
+sub.ls g g g
+sub.ls g g imm
+sub.ls g sp imm
+sub.ls sp sp imm
+sub.lt g g g
+sub.lt g g imm
+sub.lt g sp imm
+sub.lt sp sp imm
+sub.mi g g g
+sub.mi g g imm
+sub.mi g sp imm
+sub.mi sp sp imm
+sub.ne g g g
+sub.ne g g imm
+sub.ne g sp imm
+sub.ne sp sp imm
+sub.pl g g g
+sub.pl g g imm
+sub.pl g sp imm
+sub.pl sp sp imm
+sub.ucc g g g
+sub.ucc g g imm
+sub.ucc g imm
+sub.ucc.cc g g g
+sub.ucc.cc g g imm
+sub.ucc.cs g g g
+sub.ucc.cs g g imm
+sub.ucc.eq g g g
+sub.ucc.eq g g imm
+sub.ucc.ge g g g
+sub.ucc.ge g g imm
+sub.ucc.gt g g g
+sub.ucc.gt g g imm
+sub.ucc.hi g g g
+sub.ucc.hi g g imm
+sub.ucc.le g g g
+sub.ucc.le g g imm
+sub.ucc.ls g g g
+sub.ucc.ls g g imm
+sub.ucc.lt g g g
+sub.ucc.lt g g imm
+sub.ucc.mi g g g
+sub.ucc.mi g g imm
+sub.ucc.ne g g g
+sub.ucc.ne g g imm
+sub.ucc.pl g g g
+sub.ucc.pl g g imm
+sub.ucc.vc g g g
+sub.ucc.vc g g imm
+sub.ucc.vs g g g
+sub.ucc.vs g g imm
+sub.vc g g g
+sub.vc g g imm
+sub.vc g sp imm
+sub.vc sp sp imm
+sub.vs g g g
+sub.vs g g imm
+sub.vs g sp imm
+sub.vs sp sp imm
+wr of what is not known
+wr.fft1 half cplx
+wr.fft1 half_fixed cplx
+wr.fft1 line half
+wr.fft1 line half_fixed
+wr.fft1 line single
+wr.fft1 single cplx
+wr.fft1 two half
+wr.fft1 two half_fixed
+wr.fft1 two single
+wr.fft2 half cplx
+wr.fft2 half_fixed cplx
+wr.fft2 line half
+wr.fft2 line half_fixed
+wr.fft2 line single
+wr.fft2 single cplx
+wr.fft3 half cplx
+wr.fft3 half_fixed cplx
+wr.fft3 line half
+wr.fft3 line half_fixed
+wr.fft3 line single
+wr.fft3 single cplx
+wr.fft4 half cplx
+wr.fft4 half_fixed cplx
+wr.fft4 line half
+wr.fft4 line half_fixed
+wr.fft4 line single
+wr.fft4 single cplx
+wr.hlinecplx half cplx
+wr.hlinecplx half real
+wr.hlinecplx half_fixed cplx
+wr.hlinecplx half_fixed real
+wr.hlinecplx single cplx
+wr.hlinecplx single real
+wr.straight half clr
+wr.straight half real
+wr.straight half_fixed clr
+wr.straight half_fixed real
+wr.straight single clr
+wr.straight single real
+xor g g g
+xor g g imm
+xor g imm
+xor.cc g g g
+xor.cc g g imm
+xor.cs g g g
+xor.cs g g imm
+xor.eq g g g
+xor.eq g g imm
+xor.ge g g g
+xor.ge g g imm
+xor.gt g g g
+xor.gt g g imm
+xor.hi g g g
+xor.hi g g imm
+xor.le g g g
+xor.le g g imm
+xor.ls g g g
+xor.ls g g imm
+xor.lt g g g
+xor.lt g g imm
+xor.mi g g g
+xor.mi g g imm
+xor.ne g g g
+xor.ne g g imm
+xor.pl g g g
+xor.pl g g imm
+xor.vc g g g
+xor.vc g g imm
+xor.vs g g g
+xor.vs g g imm

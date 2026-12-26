@@ -124,7 +124,8 @@ def common : List Rule := [
   ⟨"no-reset", some (.iss, "2026-12-23"), [.config], fun s => swReset.get s = 0⟩,
   ⟨"no-clear-pending", none, [.config], fun s => clearPending.get s = 0⟩,
   ⟨"immediate-start", some (.iss, "2026-12-23"), [.ctrl], fun s => startType.get s = 0⟩,
-  ⟨"whole-block", some (.both, "2026-12-23"), [.ctrl], fun s => firstSymbol.get s = 1 ∧ lastSymbol.get s = 1 ∧ beforeLast.get s = 0⟩,
+  -- a convolutional decode without the first-symbol flag gives wrong bits on the chip and crashes the ISS, one without the last writes nothing on either
+  ⟨"whole-block", some (.both, "2026-11-22"), [.ctrl], fun s => firstSymbol.get s = 1 ∧ lastSymbol.get s = 1 ∧ beforeLast.get s = 0⟩,
   ⟨"no-trigger", none, [.ctrl], fun s => s .ctrl / 2 ^ 7 = 0 ∧ (s .ctrl / 2 ^ 3) % 2 = 0⟩,
   ⟨"one-stream", some (.iss, "2026-12-23"), [.config], fun s => streams.get s = 1⟩,
   ⟨"no-transpose", some (.iss, "2026-12-23"), [.config], fun s => transposeEn.get s = 0⟩,
@@ -146,7 +147,7 @@ def bccCommon : List Rule := [
   ⟨"one-bcc-encoder", some (.iss, "2026-12-23"), [.config], fun s => bccEncoders.get s = 1⟩]
 
 def encodeCommon : List Rule := [
-  ⟨"read-count", some (.both, "2026-12-23"), [.readCount, .sizes], fun s => readBits.get s = dataBits.get s ∧ 0 < dataBits.get s⟩,
+  ⟨"read-count", some (.iss, "2026-12-23"), [.readCount, .sizes], fun s => readBits.get s = dataBits.get s ∧ 0 < dataBits.get s⟩,
   ⟨"scrambler-seed", some (.iss, "2026-12-23"), [.bypass, .scrambler], fun s => noScrambler.get s = 1 ∨ (seed.get s ≠ 0 ∧ mode11b.get s = 0)⟩,
   ⟨"coded-bits", some (.iss, "2026-12-23"), [.sizes, .config, .ldpcConfig, .ldpcSizes, .bccConfig, .puncMask], fun s => codedBits.get s = codedLen s⟩,
   -- also with the interleaver off: the output is cut to whole groups of the modulation field
@@ -184,18 +185,20 @@ def ldpcDecode : List Rule := [
   ⟨"decode-no-deinterleaver", some (.chip, "2026-08-23"), [.bypass], fun s => noInterleaver.get s = 1⟩,
   ⟨"decode-no-descrambler", some (.chip, "2026-08-23"), [.bypass], fun s => noScrambler.get s = 1⟩,
   ⟨"ldpc-decoder-on", some (.chip, "2026-08-23"), [.bypass], fun s => noLdpcDecoder.get s = 0⟩,
-  ⟨"decode-sizes", some (.chip, "2026-11-22"), [.ldpcSizes, .sizes, .readCount, .ldpcConfig], fun s =>
+  -- the chip waits for ever on a convolutional decode with too small a count (below); an LDPC decode with one was not tried
+  ⟨"decode-sizes", none, [.ldpcSizes, .sizes, .readCount, .ldpcConfig], fun s =>
     match codeOf s with
     | some C => shortBits.get s = 0 ∧ dataBits.get s = C.k ∧ codedBits.get s = C.n ∧ readBits.get s = C.n
     | none => false⟩]
 
+/-- Without `queue_output` such a decode writes its result all the same, unlike an LDPC decode: 40 decodes on one board (2026-12-23). -/
 def bccDecode : List Rule := [
   ⟨"decode-no-deinterleaver", some (.chip, "2026-11-22"), [.bypass], fun s => noInterleaver.get s = 1⟩,
   ⟨"decode-no-descrambler", none, [.bypass], fun s => noScrambler.get s = 1⟩,
   ⟨"viterbi-on", none, [.bypass], fun s => noViterbi.get s = 0⟩,
-  ⟨"decode-puncture", some (.chip, "2026-12-23"), [.bccConfig, .puncMask, .sizes], fun s =>
+  -- the four patterns are right on a chip (600 decodes, 2026-12-23); nobody has tried another one in a decode
+  ⟨"decode-puncture", none, [.bccConfig, .puncMask, .sizes], fun s =>
     (punctureLength.get s, puncture.get s) ∈ punctures ∧ 2 * dataBits.get s % punctureLength.get s = 0⟩,
-  ⟨"decode-queue-output", some (.chip, "2026-12-23"), [.ctrl], fun s => queueOutput.get s = 1⟩,
   ⟨"decode-sizes", some (.chip, "2026-11-22"), [.sizes, .readCount, .numPad, .bccConfig, .puncMask], fun s =>
     padBits.get s < dataBits.get s ∧ readBits.get s = codedBits.get s ∧
       codedBits.get s = 2 * dataBits.get s / punctureLength.get s * (kept (puncture.get s) (punctureLength.get s)).length⟩]
@@ -236,7 +239,7 @@ theorem rules_reads (s : Regs) {r : Rule} (hr : r ∈ rules s) (t : Regs) (h : �
   simp only [common, ldpcCommon, bccCommon, encodeCommon, ldpcEncode, bccEncode, ldpcDecode, bccDecode, List.mem_cons,
     List.not_mem_nil, or_false] at key
   rcases key with (h1 | h1 | h1 | h1 | h1 | h1 | h1 | h1 | h1 | h1 | h1 | h1) | (h1 | h1 | h1) | h1 | (h1 | h1 | h1 | h1) |
-      (h1 | h1 | h1) | (h1 | h1 | h1 | h1 | h1 | h1) | (h1 | h1 | h1 | h1 | h1 | h1) | (h1 | h1 | h1 | h1 | h1 | h1) <;> subst h1 <;>
+      (h1 | h1 | h1) | (h1 | h1 | h1 | h1 | h1 | h1) | (h1 | h1 | h1 | h1 | h1 | h1) | (h1 | h1 | h1 | h1 | h1) <;> subst h1 <;>
     simp only [List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq] at h <;>
     simp only [Field.get, codeOf, codedLen, readHalves, writeHalves, outLen, encode, ldpc, clearPending, swReset, modulation, bandwidth,
       streams, bccEncoders, stride, transposeEn, dataBits, codedBits, padBits, puncture, punctureLength, startState, endState, repeatEn,
@@ -250,7 +253,7 @@ theorem accepts_codedBits {s : Regs} (h : accepts s = true) (he : encode.get s =
     (by by_cases hl : ldpc.get s = 1 <;> simp [rules, he, hl, encodeCommon])
   simpa using this
 
-/-! Known mistakes, refused: the LDPC decode that computed and wrote nothing for months, the interleaver left on in a decode, the
+/-! Known mistakes, refused: the LDPC decode that computes and writes nothing, the interleaver left on in a decode, the
 `DMEM` interface switched off, and the pattern for rate 2/3 from the vendor driver's documentation. -/
 
 /-- Registers from a list; the others are 0. -/

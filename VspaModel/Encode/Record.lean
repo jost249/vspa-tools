@@ -8,8 +8,8 @@ MCDisassembler), on family-local codes, with their correctness:
 * `decodeIn_encode`: an instruction of a *canonical* record decodes to itself,
   `decode (encode i) = some i`.
 
-The theorems are stated for any record list that is well-formed (`wfB`) and are instantiated for
-the generated description `Target.records` at the end, where the side conditions are decided.
+The theorems are stated for any record list that is well-formed (`wfB`). `RecordTable.lean` instantiates them for the generated description `Target.records`:
+deciding the side conditions takes far more time and memory than all the rest, and the assembler does not need it.
 -/
 import VspaModel.Target.Data
 import VspaModel.Encode.Bits
@@ -382,27 +382,5 @@ def encode (i : Insn) : Option (Family × Nat) := encodeIn records.toList i
 
 /-- Decode a family-local code of the VSPA2 description. -/
 def decode (fam : Family) (w : Nat) : Option Insn := decodeIn records.toList fam w
-
-/-- Every record of the description is well-formed (decided). -/
-theorem records_wf : records.toList.all wfB = true := by decide +kernel
-
-/-- The records listed as canonical are canonical (decided). -/
-theorem records_canonical : canonicalRecords.all (canonicalB records.toList) = true := by decide +kernel
-
-theorem records_WF : ∀ r ∈ records.toList, WF r := by
-  intro r hr
-  exact wfB_iff r (List.all_eq_true.1 records_wf r hr)
-
-theorem decode_sound (fam : Family) (w : Nat) (i : Insn) (h : decode fam w = some i) :
-    encode i = some (fam, w) := decodeIn_sound _ fam w i h
-
-theorem decode_complete (i : Insn) (fam : Family) (w : Nat) (h : encode i = some (fam, w)) :
-    ∃ j, decode fam w = some j ∧ encode j = some (fam, w) :=
-  decodeIn_complete _ records_WF i fam w h
-
-/-- **`decode (encode i) = some i`** for every instruction of a canonical record. -/
-theorem decode_encode (i : Insn) (hi : i.enc ∈ canonicalRecords) (fam : Family) (w : Nat)
-    (h : encode i = some (fam, w)) : decode fam w = some i :=
-  decodeIn_encode _ records_WF i (List.all_eq_true.1 records_canonical _ hi) fam w h
 
 end Vspa.Encode

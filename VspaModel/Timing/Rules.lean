@@ -160,8 +160,7 @@ def hasNco (b : Bundle) : Bool :=
 /-- The AU result register V holds the result of the newest op whose 4-cycle
 latency has elapsed: a `wr` in bundle J writes the result of the newest AU op in a
 bundle ≤ J−4 (in a dense schedule that is exactly J−4; with idle
-bundles in between, a later wr still sees the same result — some kernels rely
-on it). Two `wr` catching the same op, or a `wr` with no op before it, are flagged;
+bundles in between, a later wr still sees the same result). Two `wr` catching the same op, or a `wr` with no op before it, are flagged;
 an op that no `wr` catches before V moves on is reported as info. -/
 def ruleT2 (c : Ctx) : RM Unit := do
   let n := c.size
@@ -502,9 +501,8 @@ def rangeSets (b : Bundle) : List (Nat × Nat × Bool) :=
         (n, port, !(evalConst a == some 0 && evalConst b == some 0))
     | _, _ => none
 
-/-- 🧪 corpus scan + ISS 2026-12-22 (tests/machine/vspa/vrange.sx): ranges are
-left active on return by almost every function that sets one, and the callee clears (`clr.VRA`)
-at entry; so at entry and after a `jsr` a port's ranges are unknown (T19-vra-unknown). A step
+/-- 🧪 ISS 2026-12-22 (tests/machine/vspa/vrange.sx): a caller may
+leave ranges active, and the callee clears (`clr.VRA`) at entry; so at entry and after a `jsr` a port's ranges are unknown (T19-vra-unknown). A step
 through a port with range 2 set and range 1 at `0, 0` traps the ISS (T19-vra-range2). -/
 def ruleVra (c : Ctx) : RM Unit := do
   -- per port: range 1, range 2, and why they are unknown (`none`: do not report — code reached
@@ -530,7 +528,7 @@ def ruleVra (c : Ctx) : RM Unit := do
         else if r1[q]!.isNone || r2[q]!.isNone then
           if let some w := why[q]! then
             report c i "T19-vra-unknown" .warning
-              s!"a step through {portName q} while its address ranges are unknown ({w}): callers leave ranges active (89 of the 90 corpus functions that set one return with it); clr.VRA or set both ranges of {portName q} first (corpus scan 2026-12-22)"
+              s!"a step through {portName q} while its address ranges are unknown ({w}): callers may leave ranges active; clr.VRA or set both ranges of {portName q} first"
             why := why.set! q none
       -- clr.VRA, then the range sets, take effect from the next bundle
       if b.insns.any (fun ins => lowerS ins.mnemonic == "clr.vra") then
@@ -820,7 +818,7 @@ def phaseSwapReg (b : Bundle) : Option String :=
 accumulator plus v) from the next bundle on (🧪 ISS 2026-12-21, `oracle/probe_nco.py` cases
 `swap_val`, `swap_lat1`, and ✅ one board in check 3; scratch probe: reads at 1–4 bundles all see
 it). A read of gX after the write and before gX is written again uses that value, not the phase
-written. NXP code does that on purpose (phase continuation); compiled code that treats gX as
+written. That can be intended (phase continuation); compiled code that treats gX as
 unchanged is wrong. -/
 def ruleNcoSwap (c : Ctx) : RM Unit := do
   for k in [0:c.size] do

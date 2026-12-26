@@ -13,6 +13,8 @@
    shapes vspa2-as rejects or mis-assembles are errors, and a linked image has the values the
    rule predicts (`.word _x*2 + b` = byte b of `_x`).
 
+5. Operations that don't go together in one bundle are an error (`BUNDLES`). vspa2-as refuses most of them too (docs/ENCODING.md §4).
+
     python3 -I encoding/check_directives.py"""
 from __future__ import annotations
 
@@ -367,6 +369,12 @@ def linked(ours, d: Path) -> bool:
     return good
 
 
+# a bundle, and whether it can be one
+BUNDLES = [("mv a2, 5; fnop", False), ("fnop; mv a2, 5", False), ("mv a2, 5; rts", True), ("fnop; rts", True), ("rts; fnop", True), ("fnop; rts; rts", False),
+           ("rts; loop_begin", False), ("loop_end; loop_end", False), ("fnop; wr.fftn", False), ("clr R0; ld R0", False), ("clr.au; clr.au", False), ("clr.au; maf", False),
+           ("nop; nop", True), ("nop; nop; nop", False)]
+
+
 def main() -> int:
     ours = lakebin.exe("vspa-as")
     ok = True
@@ -459,6 +467,15 @@ def main() -> int:
         good = r2.returncode != 0 and "unsupported directive" in r2.stderr
         print(f"unknown directive is an error: {'ok' if good else 'FAIL'}")
         ok &= good
+        why = ""
+        for k, (bundle, fits) in enumerate(BUNDLES):
+            src = f"    .section .text\n    {bundle};\n"
+            r, o = assemble(ours, [], src, d, f"bo{k}")
+            _, on = assemble(nxp.AS, nxp.AS_FLAGS, src, d, f"bn{k}")
+            if (o is not None) != fits or (fits and o != on) or (not fits and "can't be one bundle" not in r.stderr):
+                why += f" `{bundle}`"
+        print(f"bundles that don't go together are errors: {'ok' if not why else 'FAIL at' + why}")
+        ok &= not why
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
 

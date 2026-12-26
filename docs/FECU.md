@@ -15,9 +15,9 @@ is right on the ISS and not tried on the chip. The model covers a command for on
 | Rules | A violation does this |
 |---|---|
 | `decode-limit` | none seen: the measured decodes had limits from 1 to 63 passes |
-| `queue-output` | the LDPC decoder computes and writes nothing (chip) |
+| `queue-output` | an LDPC decode computes and its result is discarded (chip). A convolutional decode writes its result either way (measured on one board) |
 | `decode-no-deinterleaver`, `decode-no-descrambler`, `ldpc-decoder-on`, `dmem-interface` | the decode gives nothing or wrong bits (chip) |
-| `decode-sizes`, `read-count` | with a count too small the chip waits for ever. The ISS ends, with wrong bits |
+| `decode-sizes`, `read-count` | a convolutional decode with a count too small waits for ever on the chip; the ISS ends, with wrong bits. An encode gives wrong bits on the ISS. Other cases were not tried on the chip |
 | `no-reset`, `immediate-start`, `whole-block`, `one-stream`, `one-bcc-encoder`, `no-transpose` | no end, wrong bits, or the ISS crashes |
 | `whole-words`, `scrambler-seed`, `ldpc-…`, `bcc-…`, `coded-bits`, `tail-fits`, `tone-mapping-size`, `interleaver-size` | wrong bits, or the ISS crashes |
 | `modulation-groups` | the output is cut to whole groups of `max(1, bits per carrier / 2)` bits, even with the interleaver off (ISS). Found by the test |

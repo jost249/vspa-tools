@@ -1,0 +1,32 @@
+// c[i] = a[i] + b[i] for each of the 32 numbers in single precision of a line, over n lines.
+//
+//   void own_add_sf(cfloat32 *c, const cfloat32 *a, const cfloat32 *b, unsigned n)
+//
+// Three bundles for a line: two loads and one store, and a bundle has one memory access. All buffers start
+// at a line, n >= 1. It loads four lines of a and b beyond the n-th and does not use them.
+//
+// Line i: loads at 3i and 3i+1, `rd` at 3i+5, rmad at 3i+7, written to R4 at 3i+11, stored at 3i+14.
+    .section .text
+    .global _own_add_sf
+    .type _own_add_sf, @function
+_own_add_sf:
+    clr.VRA;
+    ld.laddr [a1]+1; set.VRAptr rS0, 64;
+    ld.laddr [a2]+1; set.VRAptr rV, 256;
+    set.Smode S0straight, S1real1, S2straight; set.VRAptr rS2, 192;
+    ld.laddr [a1]+1; ld.normal R1; set.prec single, single, single, single, single;
+    ld.laddr [a2]+1; ld.normal R3; set.VRAptr rSt, 4;
+    rd S0; rd S1; rd S2;
+    ld.laddr [a1]+1; ld.normal R1;
+    ld.laddr [a2]+1; ld.normal R3; rmad;
+    rd S0; rd S1; rd S2; set.loop g0, 3;
+    ld.laddr [a1]+1; ld.normal R1;
+    ld.laddr [a2]+1; ld.normal R3; rmad;
+    rd S0; rd S1; rd S2; wr.straight;
+    ld.laddr [a1]+1; ld.normal R1; loop_begin;
+    ld.laddr [a2]+1; ld.normal R3; rmad;
+    st.laddr [a0]+1; rd S0; rd S1; rd S2; wr.straight; loop_end;
+    rts;
+    rmad;
+    nop;
+    .size _own_add_sf, . - _own_add_sf

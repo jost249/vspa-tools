@@ -9,8 +9,16 @@ Our VSPA2 assembler (toolchain layer T1). Input: assembler source after the C pr
 * default / `--hex`: one line per section, `<name> <size> <hex bytes>`;
 * `-o FILE`: the ELF relocatable object, as vspa2-as writes it (`Elf.object`);
 * `-o FILE --section NAME`: the raw bytes of one section.
+
+A bundle whose operations don't go together is an error (`Pack.legalBundle`). Without that check the encoder would drop an operation beside `fnop`, or put two
+into one field. vspa2-as refuses nearly all of these too. We also refuse a few that it takes: `fnop; wr.fftn`, where it drops the `wr` without a word, and
+`clr R0; ld R0`, for which it has a second encoding of `ld Rn` that our table lacks.
+
+`lake build vspa-as` does not check the theorems about the instruction table (`decode_sound`, `decode_complete`, `decode_encode`): they are in
+`Encode/RecordTable.lean`, which no program imports. `lake build VspaModel.Encode.RecordTable` checks them.
 -/
 import VspaModel.Encode.Elf
+import VspaModel.Pack.Legal
 import VspaModel.Sx.Preprocess
 
 open Vspa Vspa.Encode
@@ -41,6 +49,26 @@ def hexOf (b : ByteArray) : String :=
     let h := (Nat.toDigits 16 x.toNat)
     s ++ String.ofList (if h.length == 1 then '0' :: h else h)) ""
 
+/-- What is wrong with a bundle that is not legal. -/
+def whyNot (ops : List Pack.MOp) : String :=
+  let control := ["rts", "loop_begin", "loop_end", "swbreak", "break", "fnop"]
+  let twice := control.filter fun m => (ops.filter (mnLower ·.text == m)).length > 1
+  if ops.any (·.isFnop) && ops.any (fun o => !control.contains (mnLower o.text)) then
+    "fnop fills the word, and only rts, loop_begin, loop_end or swbreak can stand beside it"
+  else if !twice.isEmpty then s!"{", ".intercalate twice} twice"
+  else if ops.any (·.rvWrite) then
+    "two operations need the same part of the instruction word, or one that writes [rV] stands beside a store or a wr"
+  else "two operations need the same part of the instruction word, or may not stand together"
+
+/-- The first bundle that is not legal, with its line. -/
+def illegal (st : St) : Option String :=
+  let ctx : Ctx := { vidx := formIndex false, iidx := formIndex true }
+  st.secs.toList.findSome? fun (_, items) => items.toList.findSome? fun
+    | .bundle b =>
+      let ops := b.ops.map (Pack.mkOp ctx b.syms)
+      if Pack.legalBundle ops then none else some s!"line {b.line}: `{"; ".intercalate b.ops}` can't be one bundle: {whyNot ops}"
+    | _ => none
+
 def main (args : List String) : IO UInt32 := do
   match parseArgs args {} with
   | .error e => IO.eprintln e; return 2
@@ -60,6 +88,7 @@ def main (args : List String) : IO UInt32 := do
       if !st.unsupported.isEmpty then
         for (ln, s) in st.unsupported do IO.eprintln s!"{file}:{ln}: error: unsupported directive: {s}"
         return 1
+      if let some e := illegal st then IO.eprintln s!"{file}: {e}"; return 1
       for (ln, s) in st.warnings do IO.eprintln s!"{file}:{ln}: warning: {s}"
       match o.out, o.sect with
       | some f, some sect =>

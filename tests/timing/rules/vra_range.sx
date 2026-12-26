@@ -1,5 +1,5 @@
 // Rule tests for T19-vra-unknown and T19-vra-range2 (docs/RULES.md). At entry and after a jsr a
-// port's ranges are unknown: callers leave them active (corpus scan 2026-12-22). clr.VRA, or both
+// port's ranges are unknown: callers may leave them active. clr.VRA, or both
 // ranges of the port, make them known. Range 2 set with range 1 at 0, 0 traps the ISS on the next
 // step through the port (tests/machine/vspa/vrange2.sx).
     .section .text

@@ -1,0 +1,23 @@
+// answer = 1 + 2 + ... + 10
+    .section .init
+    .global _start
+_start:
+    set.creg 22, 0;
+    set.creg 4, 0;
+    mv g1, 0;
+    mv g2, 0;
+    mv a0, _answer;
+    set.loop 10, 2;
+    nop;
+    add g1, g1, 1; loop_begin;
+    add g2, g2, g1; loop_end;
+    st [a0], g2;
+    nop;
+    done;
+    nop;
+    nop;
+    nop;
+    .section .data
+    .global _answer
+_answer:
+    .long 0
