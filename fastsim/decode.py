@@ -327,7 +327,7 @@ def step(t):
 
 # ── the linked file ──
 def read_elf(path):
-    """-> (entry, [(name, address, flags, bytes)] of the loaded sections, {symbol: address})"""
+    """-> (entry, [(name, address, flags, bytes)] of the loaded sections, {symbol: address}). A global symbol counts before a local one of the same name"""
     d = open(path, "rb").read()
     if d[:6] != b"\x7fELF\x01\x01":
         raise ValueError(f"{path}: not a 32-bit little-endian ELF file")
@@ -335,7 +335,7 @@ def read_elf(path):
     es, n, sx = struct.unpack_from("<3H", d, 46)
     sh = [struct.unpack_from("<10I", d, shoff + i * es) for i in range(n)]
     name = lambda tab, off: d[sh[tab][4] + off:d.index(b"\0", sh[tab][4] + off)].decode()
-    secs, syms = [], {}
+    secs, syms, local = [], {}, {}
     for s in sh:
         if s[2] & 2 and s[5]:
             secs.append((name(sx, s[0]), s[3], s[2], bytes(s[5]) if s[1] == 8 else d[s[4]:s[4] + s[5]]))
@@ -343,8 +343,8 @@ def read_elf(path):
             for j in range(0, s[5], 16):
                 nm, val, _sz, info, _o, shn = struct.unpack_from("<IIIBBH", d, s[4] + j)
                 if nm and shn and info & 15 != 4:
-                    syms.setdefault(name(s[6], nm), val)
-    return entry, secs, syms
+                    (syms if info >> 4 else local).setdefault(name(s[6], nm), val)
+    return entry, secs, {**local, **syms}
 
 
 IPPU = 0x20000000

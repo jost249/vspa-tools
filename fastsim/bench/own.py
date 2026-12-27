@@ -204,6 +204,24 @@ def decoder(tmp):
     return "the decoder"
 
 
+def symbols(tmp):
+    """a global symbol counts before a local one of the same name, wherever the two stand; a local one alone is found too"""
+    strings, table = b"\0count\0own\0", bytes(16)
+    for name, address, binding in ((1, 0x100, 0), (7, 0x300, 0), (1, 0x200, 1)):
+        table += struct.pack("<IIIBBH", name, address, 4, binding << 4 | 1, 0, 1)
+    names, body, heads = b"\0.symtab\0.strtab\0.shstrtab\0", b"", [(0,) * 10]
+    for name, kind, link, info, entry, b in ((1, 2, 2, 3, 16, table), (9, 3, 0, 0, 0, strings), (17, 3, 0, 0, 0, names)):
+        heads.append((name, kind, 0, 0, 52 + len(body), len(b), link, info, 1, entry))
+        body += b + bytes(-len(b) % 4)
+    path = os.path.join(tmp, "symbols.elf")
+    with open(path, "wb") as f:
+        f.write(b"\x7fELF\x01\x01\x01".ljust(16, b"\0") + struct.pack("<2H5I6H", 2, 0x40C8, 1, 0, 0, 52 + len(body), 0, 52, 0, 0, 40, len(heads), 3))
+        f.write(body + b"".join(struct.pack("<10I", *h) for h in heads))
+    got = decode.read_elf(path)[2]
+    assert got == {"count": 0x200, "own": 0x300}, got
+    return "global symbols before local ones"
+
+
 def refused(tmp):
     """an instruction without a rule and a register nobody has written: a message with its name"""
     for text, name in (("    mv a0, 0;\n    set.range a0, a4, g0;\n", "set.range"), ("    st.laddr [a0]+1;\n", "st")):
@@ -276,7 +294,7 @@ def main(names):
         return 77
     with tempfile.TemporaryDirectory(prefix="fastsim-own-") as tmp:
         os.environ["XDG_CACHE_HOME"] = tmp      # translated anew, not what an earlier run left
-        for test in (decoder, scalar, parted, steps, product, filtered, sums, vectors, refused, limits):
+        for test in (decoder, symbols, scalar, parted, steps, product, filtered, sums, vectors, refused, limits):
             if not names or test.__name__ in names:
                 print("ok ", test(tmp), flush=True)
     return 0
